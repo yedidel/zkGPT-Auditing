@@ -182,9 +182,9 @@ end-to-end harness, so its findings rest primarily on the
 protocol-to-implementation mapping. The central zkLLM gadget finding (the empty
 `zkReLU::prove`) is **additionally confirmed at runtime** by a differential
 harness built against the original upstream
-(`jvhs0706/zkllm-ccs2024 @ 993311e`); see
-[`paper/revision/ZKLLM_POC_comment7.md`](paper/revision/ZKLLM_POC_comment7.md)
-and [`paper/revision/poc/poc_relu.cu`](paper/revision/poc/poc_relu.cu). That PoC
+(`jvhs0706/zkllm-ccs2024 @ 993311e`), documented in the paper's revision notes
+(the zkLLM ReLU proof-of-concept write-up and its CUDA driver `poc_relu.cu`;
+available with the paper, not in this repository). That PoC
 shows the ReLU gadget emits no proof material and cannot separate an honest from
 a forged activation, while a sibling sumcheck in the same codebase rejects a
 tampered claim at runtime. An end-to-end zkLLM pipeline remains out of scope
