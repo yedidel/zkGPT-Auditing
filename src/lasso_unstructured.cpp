@@ -62,7 +62,8 @@ F open_at(F *w, G1 *Tk, G1 *gens_col, G1 blinder, int l,
           std::vector<F> &r,
           u64 *proof_bytes,
           double *prover_time_s,
-          double *verifier_time_s) {
+          double *verifier_time_s,
+          bool *open_ok = nullptr) {
     int halfl  = l / 2;
     int rownum = 1 << halfl;
     int colnum = 1 << (l - halfl);
@@ -71,9 +72,17 @@ F open_at(F *w, G1 *Tk, G1 *gens_col, G1 blinder, int l,
     brute_force_compute_LR(L, R, r.data(), l);
     F eval = lasso_core::mle_eval(w, r.data(), l);
 
-    auto tim = hyrax::open(w, r.data(), eval, blinder, gens_col, L, R, Tk, l);
+    // lasso-fork (binding fix): Release-active Hyrax binding verdict.
+    bool bind_ok = false;
+    auto tim = hyrax::open(w, r.data(), eval, blinder, gens_col, L, R, Tk, l,
+                           &bind_ok);
     *prover_time_s   += tim.first;
     *verifier_time_s += tim.second;
+    if (!bind_ok) {
+        std::cerr << "[lasso_unstructured] Hyrax opening FAILED: committed "
+                     "polynomial does not bind the claimed evaluation.\n";
+        if (open_ok) *open_ok = false;
+    }
 
     int log_col = 0;
     while ((1 << log_col) < colnum) ++log_col;
@@ -418,11 +427,14 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
         return out;
     }
 
+    bool e_bind_ok = true;
     F E_open = open_at(E_f.data(), Tk_E, gens_M.g.data(), gens_M.blinder,
                        log_M, r_E,
                        &out.proof_size_bytes,
                        &out.prover_time_s,
-                       &out.verifier_time_s);
+                       &out.verifier_time_s,
+                       &e_bind_ok);
+    if (!e_bind_ok) out.sound = false;
     if (!(E_open - E_final).isZero()) {
         std::cerr << "[lasso_unstructured] sumcheck final claim != Hyrax "
                      "opening for E\n";
@@ -471,14 +483,18 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
     F tau   = mc.tau;
     F tau_sq = tau * tau;
 
+    // lasso-fork (binding fix): each check now threads a Release-active Hyrax
+    // binding flag; a committed opening that does not bind rejects the discharge.
     auto check_init = [&]() {
+        bool bind_ok = true;
         std::vector<F> z = mc.gp_init.final_point;
         F J  = lasso_core::integer_index_mle(z.data(), (int)z.size());
         F Tv = open_at(T_local.data(), Tk_T, gens_N.g.data(),
                        gens_N.blinder, log_N, z,
                        &out.proof_size_bytes,
                        &out.prover_time_s,
-                       &out.verifier_time_s);
+                       &out.verifier_time_s, &bind_ok);
+        if (!bind_ok) return false;
         F leaf = gamma - (J + tau * Tv + tau_sq * F_ZERO);
         if (!(leaf - mc.gp_init.final_claim).isZero()) {
             std::cerr << "[lasso_unstructured] init multiset mismatch\n";
@@ -488,18 +504,20 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
     };
 
     auto check_final_set = [&]() {
+        bool bind_ok = true;
         std::vector<F> z = mc.gp_final.final_point;
         F J  = lasso_core::integer_index_mle(z.data(), (int)z.size());
         F Tv = open_at(T_local.data(), Tk_T, gens_N.g.data(),
                        gens_N.blinder, log_N, z,
                        &out.proof_size_bytes,
                        &out.prover_time_s,
-                       &out.verifier_time_s);
+                       &out.verifier_time_s, &bind_ok);
         F fnv = open_at(mc_w.final_cts.data(), Tk_fn, gens_N.g.data(),
                         gens_N.blinder, log_N, z,
                         &out.proof_size_bytes,
                         &out.prover_time_s,
-                        &out.verifier_time_s);
+                        &out.verifier_time_s, &bind_ok);
+        if (!bind_ok) return false;
         F leaf = gamma - (J + tau * Tv + tau_sq * fnv);
         if (!(leaf - mc.gp_final.final_claim).isZero()) {
             std::cerr << "[lasso_unstructured] final multiset mismatch\n";
@@ -509,6 +527,7 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
     };
 
     auto check_read = [&]() {
+        bool bind_ok = true;
         std::vector<F> z = mc.gp_read.final_point;
         std::vector<F> dim_f(M);
         for (u32 k = 0; k < M; ++k) dim_f[k] = F((int)dim[k]);
@@ -516,17 +535,18 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
                          gens_M.blinder, log_M, z,
                          &out.proof_size_bytes,
                          &out.prover_time_s,
-                         &out.verifier_time_s);
+                         &out.verifier_time_s, &bind_ok);
         F Ev = open_at(E_f.data(), Tk_E, gens_M.g.data(),
                        gens_M.blinder, log_M, z,
                        &out.proof_size_bytes,
                        &out.prover_time_s,
-                       &out.verifier_time_s);
+                       &out.verifier_time_s, &bind_ok);
         F rdv = open_at(mc_w.read_cts.data(), Tk_rd, gens_M.g.data(),
                         gens_M.blinder, log_M, z,
                         &out.proof_size_bytes,
                         &out.prover_time_s,
-                        &out.verifier_time_s);
+                        &out.verifier_time_s, &bind_ok);
+        if (!bind_ok) return false;
         F leaf = gamma - (dimv + tau * Ev + tau_sq * rdv);
         if (!(leaf - mc.gp_read.final_claim).isZero()) {
             std::cerr << "[lasso_unstructured] read multiset mismatch\n";
@@ -536,6 +556,7 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
     };
 
     auto check_write = [&]() {
+        bool bind_ok = true;
         std::vector<F> z = mc.gp_write.final_point;
         std::vector<F> dim_f(M);
         for (u32 k = 0; k < M; ++k) dim_f[k] = F((int)dim[k]);
@@ -543,17 +564,18 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
                          gens_M.blinder, log_M, z,
                          &out.proof_size_bytes,
                          &out.prover_time_s,
-                         &out.verifier_time_s);
+                         &out.verifier_time_s, &bind_ok);
         F Ev = open_at(E_f.data(), Tk_E, gens_M.g.data(),
                        gens_M.blinder, log_M, z,
                        &out.proof_size_bytes,
                        &out.prover_time_s,
-                       &out.verifier_time_s);
+                       &out.verifier_time_s, &bind_ok);
         F rdv = open_at(mc_w.read_cts.data(), Tk_rd, gens_M.g.data(),
                         gens_M.blinder, log_M, z,
                         &out.proof_size_bytes,
                         &out.prover_time_s,
-                        &out.verifier_time_s);
+                        &out.verifier_time_s, &bind_ok);
+        if (!bind_ok) return false;
         F leaf = gamma - (dimv + tau * Ev + tau_sq * (rdv + F_ONE));
         if (!(leaf - mc.gp_write.final_claim).isZero()) {
             std::cerr << "[lasso_unstructured] write multiset mismatch\n";

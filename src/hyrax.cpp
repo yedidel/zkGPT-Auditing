@@ -435,12 +435,19 @@ Pack bullet_reduce(G1 gamma, Fr*a,G1*g,int n,G1& G,Fr* x,Fr y,bool need_free) //
     return bullet_reduce(gamma_prime,aprime,gprime,n/2,G,xprime,yprime,true);
 }   
 
-void prove_dot_product(G1 comm_x, G1 comm_y, Fr* a, G1*g ,G1& G,Fr* x,Fr y,int n)  // y= <a,x> , 
+bool prove_dot_product(G1 comm_x, G1 comm_y, Fr* a, G1*g ,G1& G,Fr* x,Fr y,int n)  // y= <a,x> ,
 {
     G1 gamma=comm_x+comm_y;
     Pack p=bullet_reduce(gamma,a,g,n,G,x,y);
-    assert(p.y==p.x*p.a);
-    assert(p.gamma==p.g*p.x+G*p.y);
+    // lasso-fork (binding fix): these two equations ARE the Hyrax opening
+    // verdict (inner-product consistency + commitment binding). They used to
+    // live in assert(...), which -DNDEBUG (Release) strips, so the binding was
+    // never enforced in the timed build. Compute the verdict into a bool and
+    // RETURN it so callers can reject; the MSMs in bullet_reduce already ran
+    // above regardless, so this adds no elliptic-curve work.
+    bool ok = (p.y == p.x * p.a) && (p.gamma == p.g * p.x + G * p.y);
+    assert(ok);   // debug-only tripwire; Release now relies on the return value
+    return ok;
 }
 static ThreadSafeQueue<int> workerq,endq;
 
@@ -503,7 +510,7 @@ Fr prover_evaluate(Fr*w ,Fr*r,G1& G,G1* g, Fr*L,Fr*R,int l)  // nlogn brute forc
 }
 namespace hyrax
 {
-pair<double,double> open(Fr*w,Fr*r,Fr eval,G1&G,G1*g,Fr*L,Fr*R,G1*tk,int l)
+pair<double,double> open(Fr*w,Fr*r,Fr eval,G1&G,G1*g,Fr*L,Fr*R,G1*tk,int l,bool*open_ok)
 {
     double prover_time=0,verifier_time=0;
     int halfl=l/2;
@@ -520,10 +527,11 @@ pair<double,double> open(Fr*w,Fr*r,Fr eval,G1&G,G1*g,Fr*L,Fr*R,G1*tk,int l)
     prover_time+=verf.elapse_sec();
     verifier_time+=verf.elapse_sec();
     verf.start();
-    prove_dot_product(tprime, G*eval, L, g , G,RT,eval,colnum);
+    bool ok = prove_dot_product(tprime, G*eval, L, g , G,RT,eval,colnum);
     verf.stop();
     prover_time+=verf.elapse_sec();
     verifier_time+=blt_vtime;
+    if (open_ok) *open_ok = ok;   // propagate the Hyrax binding verdict
     return make_pair(prover_time,verifier_time);
 }
 }

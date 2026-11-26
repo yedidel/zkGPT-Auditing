@@ -116,7 +116,8 @@ F open_at(F *w, G1 *Tk, G1 *gens_col, G1 blinder, int l,
           std::vector<F> &r,
           u64 *proof_bytes,
           double *prover_time_s,
-          double *verifier_time_s) {
+          double *verifier_time_s,
+          bool *open_ok = nullptr) {
     int halfl  = l / 2;
     int rownum = 1 << halfl;
     int colnum = 1 << (l - halfl);
@@ -125,9 +126,19 @@ F open_at(F *w, G1 *Tk, G1 *gens_col, G1 blinder, int l,
     brute_force_compute_LR(L, R, r.data(), l);
     F eval = lasso_core::mle_eval(w, r.data(), l);
 
-    auto tim = hyrax::open(w, r.data(), eval, blinder, gens_col, L, R, Tk, l);
+    // lasso-fork (binding fix): capture the Hyrax opening verdict so callers
+    // can REJECT when the opened value does not bind the committed polynomial.
+    // Release-active now (no longer gated by a compiled-out assert).
+    bool bind_ok = false;
+    auto tim = hyrax::open(w, r.data(), eval, blinder, gens_col, L, R, Tk, l,
+                           &bind_ok);
     *prover_time_s   += tim.first;
     *verifier_time_s += tim.second;
+    if (!bind_ok) {
+        std::cerr << "[lasso_surge] Hyrax opening FAILED: committed polynomial "
+                     "does not bind the claimed evaluation at this point.\n";
+        if (open_ok) *open_ok = false;
+    }
 
     int log_col = 0;
     while ((1 << log_col) < colnum) ++log_col;
@@ -700,11 +711,14 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
     // prover could send any value as v(z_z) and the Surge identity check would
     // be meaningless. Opening at z_z (the same point used by all per-subtable
     // sumchecks) keeps the Lasso instance self-consistent.
+    bool v_bind_ok = true;
     F v_open = open_at(v_vec.data(), Tk_v, gens_M.g.data(), gens_M.blinder,
                        log_M, z_z,
                        &out.proof_size_bytes,
                        &out.prover_time_s,
-                       &out.verifier_time_s);
+                       &out.verifier_time_s,
+                       &v_bind_ok);
+    if (!v_bind_ok) out.sound = false;
     if (!(v_open - v_at_zz).isZero()) {
         std::cerr << "[lasso_surge] C_v opening at z_z disagrees with the "
                      "claimed v(z_z); refusing the proof.\n";
@@ -777,11 +791,14 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
     //     gp_write final points; open final_cts_α at gp_final final point.
     // -----------------------------------------------------------------------
     for (u32 a = 0; a < NUM_SUB; ++a) {
+        bool e_bind_ok = true;
         F E_open = open_at(E_arr[a].data(), Tk_E[a], gens_M.g.data(),
                            gens_M.blinder, log_M, r_arr[a],
                            &out.proof_size_bytes,
                            &out.prover_time_s,
-                           &out.verifier_time_s);
+                           &out.verifier_time_s,
+                           &e_bind_ok);
+        if (!e_bind_ok) out.sound = false;
         if (!(E_open - E_at_w[a]).isZero()) {
             std::cerr << "[lasso_surge] α=" << a
                       << ": sumcheck final claim != Hyrax opening for E_α\n";
@@ -828,41 +845,55 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
         std::vector<F> rp_write = mc.gp_write.final_point;
         std::vector<F> rp_final = mc.gp_final.final_point;
 
+        // lasso-fork (binding fix): accumulate the Hyrax binding verdict of
+        // every counter/dim/E opening below. If any opening fails to bind to
+        // its commitment, the discharge rejects — Release-active now.
+        bool bind_ok = true;
+
         F dim_at_r = open_at(dim_a_f.data(), Tk_dim, gens_M.g.data(),
                              gens_M.blinder, log_M, rp_read,
                              &out.proof_size_bytes,
                              &out.prover_time_s,
-                             &out.verifier_time_s);
+                             &out.verifier_time_s, &bind_ok);
         F dim_at_w = open_at(dim_a_f.data(), Tk_dim, gens_M.g.data(),
                              gens_M.blinder, log_M, rp_write,
                              &out.proof_size_bytes,
                              &out.prover_time_s,
-                             &out.verifier_time_s);
+                             &out.verifier_time_s, &bind_ok);
         F E_at_r   = open_at(E_a_f.data(), Tk_E, gens_M.g.data(),
                              gens_M.blinder, log_M, rp_read,
                              &out.proof_size_bytes,
                              &out.prover_time_s,
-                             &out.verifier_time_s);
+                             &out.verifier_time_s, &bind_ok);
         F E_at_w   = open_at(E_a_f.data(), Tk_E, gens_M.g.data(),
                              gens_M.blinder, log_M, rp_write,
                              &out.proof_size_bytes,
                              &out.prover_time_s,
-                             &out.verifier_time_s);
+                             &out.verifier_time_s, &bind_ok);
         F rd_at_r  = open_at(read_cts_f.data(), Tk_rd, gens_M.g.data(),
                              gens_M.blinder, log_M, rp_read,
                              &out.proof_size_bytes,
                              &out.prover_time_s,
-                             &out.verifier_time_s);
+                             &out.verifier_time_s, &bind_ok);
         F rd_at_w  = open_at(read_cts_f.data(), Tk_rd, gens_M.g.data(),
                              gens_M.blinder, log_M, rp_write,
                              &out.proof_size_bytes,
                              &out.prover_time_s,
-                             &out.verifier_time_s);
+                             &out.verifier_time_s, &bind_ok);
         F fn_at_p  = open_at(final_cts_f.data(), Tk_fn, gens_N.g.data(),
                              gens_N.blinder, (int)SUB_LOG, rp_final,
                              &out.proof_size_bytes,
                              &out.prover_time_s,
-                             &out.verifier_time_s);
+                             &out.verifier_time_s, &bind_ok);
+
+        // Reject immediately if any committed opening did not bind. This is the
+        // standalone-adaptive guard: the counter values used in the leaf checks
+        // below are now tied to their PRE-challenge Hyrax commitments.
+        if (!bind_ok) {
+            std::cerr << "[lasso_surge] discharge: a committed Hyrax opening "
+                         "did not bind to its commitment; rejecting.\n";
+            return false;
+        }
 
         F gamma  = mc.gamma;
         F tau    = mc.tau;
