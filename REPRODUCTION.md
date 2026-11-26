@@ -177,9 +177,19 @@ opening/binding check, confirming the restored binding enforces rather than
 being merely wired in. Rebuild `demo_llm_run` from source after this change; a
 stale binary predating the fix masks it.
 
-This harness covers zkGPT only. The zkLLM fork has no equivalent runtime
-harness, so its findings rest on the protocol-to-implementation mapping rather
-than on execution. That asymmetry is a real limitation and is stated as such.
+This harness covers zkGPT end-to-end. The zkLLM fork has no equivalent
+end-to-end harness, so its findings rest primarily on the
+protocol-to-implementation mapping. The central zkLLM gadget finding (the empty
+`zkReLU::prove`) is **additionally confirmed at runtime** by a differential
+harness built against the original upstream
+(`jvhs0706/zkllm-ccs2024 @ 993311e`); see
+[`paper/revision/ZKLLM_POC_comment7.md`](paper/revision/ZKLLM_POC_comment7.md)
+and [`paper/revision/poc/poc_relu.cu`](paper/revision/poc/poc_relu.cu). That PoC
+shows the ReLU gadget emits no proof material and cannot separate an honest from
+a forged activation, while a sibling sumcheck in the same codebase rejects a
+tampered claim at runtime. An end-to-end zkLLM pipeline remains out of scope
+because the upstream is prover-only; that residual asymmetry is a real
+limitation and is stated as such.
 
 ---
 
