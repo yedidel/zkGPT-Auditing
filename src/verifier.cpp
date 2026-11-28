@@ -1009,12 +1009,20 @@ bool verifier::verifyLasso()
                          "refusing to accept proof.\n";
         }
         lasso_sound = bench_A.sound && bench_B.sound;
+        // FIX (verifier-time accounting): charge only the Lasso VERIFIER time.
+        // The vtimer below wraps the whole Lasso block, whose wall-clock is
+        // dominated by proof GENERATION (grand-products over 2^M, commitments);
+        // attributing that block to verifier_time conflated prover work.
+        verifier_time += bench_A.verifier_time_s + bench_B.verifier_time_s;
         // Fall through to the existing teardown so the rest of the framework
         // sees a clean shutdown; the global verdict is reported by prove().
     }
 
     vtimer.stop();
-    verifier_time+=vtimer.elapse_sec();
+    // FIX (verifier-time accounting): do NOT add this block's wall-clock to
+    // verifier_time -- it includes Lasso proof generation (prover work). The
+    // Lasso verifier time is attributed above from bench_A/bench_B.verifier_time_s.
+    // verifier_time+=vtimer.elapse_sec();
 
     beta_g.clear();
     beta_gs.clear();

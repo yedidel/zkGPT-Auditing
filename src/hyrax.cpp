@@ -513,6 +513,11 @@ namespace hyrax
 pair<double,double> open(Fr*w,Fr*r,Fr eval,G1&G,G1*g,Fr*L,Fr*R,G1*tk,int l,bool*open_ok)
 {
     double prover_time=0,verifier_time=0;
+    // FIX (verifier-time accounting): blt_vtime is a cumulative program-global
+    // (see its definition), so returning it as this call's verifier time and
+    // summing across openings double-counts. Capture the baseline here and
+    // charge only this call's delta below.
+    double blt_entry = blt_vtime;
     int halfl=l/2;
     int rownum=(1<<halfl),colnum=(1<<(l-halfl));
     timer verf;
@@ -530,7 +535,7 @@ pair<double,double> open(Fr*w,Fr*r,Fr eval,G1&G,G1*g,Fr*L,Fr*R,G1*tk,int l,bool*
     bool ok = prove_dot_product(tprime, G*eval, L, g , G,RT,eval,colnum);
     verf.stop();
     prover_time+=verf.elapse_sec();
-    verifier_time+=blt_vtime;
+    verifier_time+=(blt_vtime - blt_entry);  // per-call bullet_reduce verifier time, not the cumulative global
     if (open_ok) *open_ok = ok;   // propagate the Hyrax binding verdict
     return make_pair(prover_time,verifier_time);
 }
