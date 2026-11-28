@@ -80,19 +80,23 @@ runs on the CPU, so the GPU is not used by this binary.
 | Metric | Upstream baseline | Corrected fork | Ratio |
 |---|---|---|---|
 | Total prover time | 20.7 s | 101.3 s | 4.9x |
-| Total verifier time | 0.3 s | 308.6 s | 1029x |
+| Total verifier time | 0.3 s | 5.2 s | 17x |
 | Total proof size | 88.3 kB | 1284.2 kB | 14.5x |
 
-Component split inside the corrected total, reported in Appendix A: Surge
-prover 49.1 s, Unstructured prover 2.7 s. Verifier time is dominated by
-approximately 43 Hyrax openings, which is intrinsic to Lasso verification
-rather than to this implementation, since Hyrax verification scales with
-witness size.
+Component split inside the corrected prover total, reported in Appendix A:
+Surge prover 49.1 s, Unstructured prover 2.7 s. The overhead is prover-side:
+generating the eight grand-product proofs over the 2^23-row memory-checking
+tables and committing the witness columns dominates. Verification is cheap
+(Surge 4.2 s, Unstructured 0.7 s, plus base GKR), because sum-check
+verification is logarithmic and the Hyrax openings are few.
 
-**Most recent reproduction (2026-11-11).** A re-run on the Lambda host
-reproduced the proof size exactly (1284.2 kB) and the prover/verifier times
-within a few percent (105.5 s / 312.7 s), consistent with ordinary machine
-variance.
+**Most recent reproduction (2026-11-28).** A re-run on the Lambda host
+reproduced the proof size exactly (1284.2 kB) and the prover time within a few
+percent (~106 s), with verifier time 5.2 s. An earlier version of this
+accounting booked the wall-clock of the combined Lasso proving-and-verification
+block (dominated by proof GENERATION) as verifier time, reporting ~308 s; that
+was a measurement-attribution error, now corrected so that verifier time
+reflects verification only.
 
 **Known documentation fault, now corrected.** Earlier revisions of this
 repository referred to the binary as `./build/main_zkgpt`. That path never
@@ -187,7 +191,15 @@ harness built against the original upstream
 available with the paper, not in this repository). That PoC
 shows the ReLU gadget emits no proof material and cannot separate an honest from
 a forged activation, while a sibling sumcheck in the same codebase rejects a
-tampered claim at runtime. An end-to-end zkLLM pipeline remains out of scope
+tampered claim at runtime. A second, self-contained proof of concept
+(`zkllm_adaptive_challenge_poc.py`, shipped with the paper's revision notes)
+reduces the non-binding-challenge forgery to a four-variable sum-check over the
+BLS12-381 scalar field and runs it end-to-end: a prover that fabricates its round
+polynomials after the challenge is drawn obtains an accepting transcript for a
+false sum under the released configuration (no witness commitment, challenge from
+`random_vec()`), and the identical forgery is rejected once the Hyrax commitment
+and Fiat-Shamir binding are restored. It demonstrates the mechanism on a
+downscaled circuit, not the released GPU pipeline. An end-to-end zkLLM pipeline remains out of scope
 because the upstream is prover-only; that residual asymmetry is a real
 limitation and is stated as such.
 
