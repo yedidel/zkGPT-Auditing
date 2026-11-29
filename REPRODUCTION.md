@@ -181,9 +181,22 @@ opening/binding check, confirming the restored binding enforces rather than
 being merely wired in. Rebuild `demo_llm_run` from source after this change; a
 stale binary predating the fix masks it.
 
-This harness covers zkGPT end-to-end. The zkLLM fork has no equivalent
-end-to-end harness, so its findings rest primarily on the
-protocol-to-implementation mapping. The central zkLLM gadget finding (the empty
+This harness covers zkGPT end-to-end. The zkLLM fork now carries an
+end-to-end adversarial harness for one stage, the skip-connection
+(residual-add) proof, built on the corrected 7B fork and mirroring the zkGPT
+`LASSO_ADV_TEST` design (env-gated, honest path byte-identical). Under
+`ZKLLM_ADV_TEST=FORGE` the prover commits a false residual output
+`z' = x + y + e_0` and picks the evaluation point as a root of the error, so the
+multilinear-extension linearity check still passes; the forged proof is rejected
+by the corrected (binding) verifier at the commit-before-challenge step and
+accepted by a verifier that models the released configuration
+(`ZKLLM_ADV_TEST=NONBINDING`). This raises the non-binding-transcript finding to
+end-to-end evidence, scoped to the skip-connection stage. The fork's other
+stages ship no standalone verifier, so the remaining zkLLM findings still rest
+on the protocol-to-implementation mapping. The harness, its four-case result
+table, and the exact reproduction commands are in the paper's revision notes
+(the zkLLM skip-connection forgery write-up) and live in the zkLLM fork
+(`netzer-git/zkllm-ccs2024`). The central zkLLM gadget finding (the empty
 `zkReLU::prove`) is **additionally confirmed at runtime** by a differential
 harness built against the original upstream
 (`jvhs0706/zkllm-ccs2024 @ 993311e`), documented in the paper's revision notes
@@ -199,9 +212,10 @@ polynomials after the challenge is drawn obtains an accepting transcript for a
 false sum under the released configuration (no witness commitment, challenge from
 `random_vec()`), and the identical forgery is rejected once the Hyrax commitment
 and Fiat-Shamir binding are restored. It demonstrates the mechanism on a
-downscaled circuit, not the released GPU pipeline. An end-to-end zkLLM pipeline remains out of scope
-because the upstream is prover-only; that residual asymmetry is a real
-limitation and is stated as such.
+downscaled circuit, not the released GPU pipeline. A *full*-pipeline end-to-end
+zkLLM forgery (beyond the single skip-connection stage above) remains out of
+scope because the released upstream is prover-only; that residual asymmetry is a
+real limitation and is stated as such.
 
 ---
 
