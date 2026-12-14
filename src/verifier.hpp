@@ -7,15 +7,17 @@
 
 #include "prover.hpp"
 #include "hyrax.hpp"
+#include "public_params.hpp"
 using namespace hyrax;
 using std::unique_ptr;
 class verifier 
 {
 public:
     prover *p;
-    const layeredCircuit &C;
+    const PublicParams &pp;      // the verifier's own public parameters
+    const layeredCircuit &C;     // pp.C
 
-    verifier(prover *pr, const layeredCircuit &cir);
+    verifier(prover *pr, const PublicParams &params);
 
     void prove(int commit_thread=4);
 
@@ -28,6 +30,7 @@ public:
 private:
     vector<vector<F>> r_u, r_v;
     vector<F> final_claim_u0, final_claim_v0;
+    bool checkShape();
     bool verifyGKR();
     bool verifyLasso();
     bool openCommit();

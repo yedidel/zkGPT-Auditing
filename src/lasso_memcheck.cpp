@@ -22,7 +22,8 @@ inline F hash_leaf(const F &gamma, const F &tau, const F &tau_sq,
 }  // namespace
 
 MemCheckProof run_memory_check(const MemCheckInputs &inp,
-                               MemCheckWitness &out_witness) {
+                               MemCheckWitness &out_witness,
+                               const std::function<void(MemCheckWitness &)> &on_counters) {
     MemCheckProof out{};
     out.sound = true;
 
@@ -71,6 +72,9 @@ MemCheckProof run_memory_check(const MemCheckInputs &inp,
     //    into the transcript first; here we use the same CSPRNG style as the
     //    rest of the codebase.
     // -----------------------------------------------------------------------
+    // lasso-fork (commit order): the counters are committed here, before the
+    // challenges below are sampled.
+    if (on_counters) on_counters(out_witness);
     out.gamma = random_field();
     out.tau   = random_field();
     F tau_sq  = out.tau * out.tau;

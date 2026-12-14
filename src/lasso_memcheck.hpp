@@ -43,6 +43,7 @@
 #define ZKCNN_LASSO_MEMCHECK_HPP
 
 #include <vector>
+#include <functional>
 
 #include "lasso_grand_product.hpp"
 #include "lasso_types.hpp"
@@ -93,8 +94,13 @@ struct MemCheckProof {
 //     E (read / write value column),
 //     read_cts, final_cts.
 // That discharge happens in the variant driver (Surge or c=1).
+// on_counters (optional) runs after read_cts / final_cts are built and BEFORE
+// the verifier's challenges (gamma, tau) are sampled. Callers use it to
+// Hyrax-commit the counters, so the commitments precede the challenges as the
+// memory-checking argument requires.
 MemCheckProof run_memory_check(const MemCheckInputs &inp,
-                               MemCheckWitness &out_witness);
+                               MemCheckWitness &out_witness,
+                               const std::function<void(MemCheckWitness &)> &on_counters = nullptr);
 
 }  // namespace lasso_core
 

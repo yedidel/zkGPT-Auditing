@@ -1,5 +1,6 @@
 #include "hyrax.hpp"
 #include "timer.hpp"
+#include "transcript.hpp"
 #include <cmath>
 #include <thread>
 #include <vector>
@@ -239,12 +240,36 @@ void brute_force_compute_LR(Fr* L,Fr* R,Fr* r,int l)
         R[k]=lagrange(r+c,halfl,k);
 }
 
-Fr brute_force_compute_eval(Fr* w,Fr* r,int l)
+Fr brute_force_compute_eval_naive(Fr* w,Fr* r,int l)
 {
     Fr ret=0;
     for(int k=0;k<(1<<l);k++)
         ret+=lagrange(r,l,k)*w[k];
     return ret;
+}
+// Linear-time O(2^l) multilinear evaluation by successive variable folding
+// (LSB-first): a[j] <- a[2j]*(1-r[i]) + a[2j+1]*r[i]. Replaces the naive
+// O(l*2^l) sum above; a one-time self-check asserts it equals the naive form.
+Fr brute_force_compute_eval(Fr* w,Fr* r,int l)
+{
+    static bool checked=false;
+    if(!checked){
+        checked=true;
+        int tl=10, tn=1<<tl;
+        std::vector<Fr> tw(tn), tr(tl);
+        for(int i=0;i<tn;i++) tw[i]=(Fr)(i+1);
+        for(int i=0;i<tl;i++) tr[i]=(Fr)(i*7+3);
+        Fr nv=0; for(int k=0;k<tn;k++) nv+=lagrange(tr.data(),tl,k)*tw[k];
+        std::vector<Fr> b(tw); int m=tn;
+        for(int i=0;i<tl;i++){int h=m>>1;Fr om=1-tr[i];for(int j=0;j<h;j++)b[j]=b[2*j]*om+b[2*j+1]*tr[i];m=h;}
+        if(!(b[0]==nv)){fprintf(stderr,"[A6 FATAL] linear MLE != naive self-check\n");abort();}
+        fprintf(stderr,"[A6] linear MLE self-check PASSED\n");
+    }
+    if(l==0) return w[0];
+    std::vector<Fr> a(w, w+(1<<l));
+    int n=1<<l;
+    for(int i=0;i<l;i++){int half=n>>1;Fr om=1-r[i];for(int j=0;j<half;j++)a[j]=a[2*j]*om+a[2*j+1]*r[i];n=half;}
+    return a[0];
 }
 
 
@@ -348,11 +373,17 @@ G1 gen_gi(G1* g,int n)
     // openings at log_M=23. Initialise base to a valid, fixed on-curve generator.
     G1 base;
     mcl::bn::hashAndMapToG1(base, "zkgpt-hyrax-generator-base", 26);
+    // FIX (transparent setup): every generator is hashed to the curve from a
+    // public label. The earlier code set g[i] = base * s_i for random scalars
+    // s_i that the process generating the parameters knows, so that party
+    // could open a commitment to any vector. With hashed generators nobody
+    // knows a discrete-logarithm relation among them.
+    #pragma omp parallel for schedule(static)
     for(int i=0;i<n;i++)
     {
-        Fr tmp;
-        tmp.setByCSPRNG();
-        g[i]=base*tmp;
+        char label[64];
+        int len = snprintf(label, sizeof(label), "zkgpt-hyrax-generator-%d", i);
+        mcl::bn::hashAndMapToG1(g[i], label, len);
     }
     return base;
 }
@@ -378,7 +409,13 @@ Pack bullet_reduce(G1 gamma, Fr*a,G1*g,int n,G1& G,Fr* x,Fr y,bool need_free) //
     gamma_minus1=G*x1a2+perdersen_commit(g+n/2,x,n/2);
     gamma_1=G*x2a1+perdersen_commit(g,x+n/2,n/2);
     Fr c,invc;
-    c.setByCSPRNG();  // step3 V choose random c
+    // step3: challenge c from the transcript after the two cross terms
+    {
+        G1 cross[2] = {gamma_minus1, gamma_1};
+        fs::recv(cross, 2, fs::MSG_IPA, "ipa:cross-terms");
+        gamma_minus1 = cross[0]; gamma_1 = cross[1];
+    }
+    c = fs::tr().challenge();
     //prover verifier both comp
     vtimer.start();
     Fr::inv(invc,c);
@@ -439,6 +476,7 @@ bool prove_dot_product(G1 comm_x, G1 comm_y, Fr* a, G1*g ,G1& G,Fr* x,Fr y,int n
 {
     G1 gamma=comm_x+comm_y;
     Pack p=bullet_reduce(gamma,a,g,n,G,x,y);
+    fs::recv(p.x, fs::MSG_IPA, "ipa:final");   // the prover's last message
     // lasso-fork (binding fix): these two equations ARE the Hyrax opening
     // verdict (inner-product consistency + commitment binding). They used to
     // live in assert(...), which -DNDEBUG (Release) strips, so the binding was
@@ -450,6 +488,12 @@ bool prove_dot_product(G1 comm_x, G1 comm_y, Fr* a, G1*g ,G1& G,Fr* x,Fr y,int n
     return ok;
 }
 static ThreadSafeQueue<int> workerq,endq;
+static std::vector<std::thread> g_phase_threads;   // workers of the current phase
+static void join_phase_threads() {
+    for (auto &th : g_phase_threads) if (th.joinable()) th.join();
+    g_phase_threads.clear();
+}
+
 
 
 void ll_commit_worker(G1*& Tk,G1*& g, ll*& row,int colnum,G1*& W)
@@ -480,14 +524,13 @@ G1* prover_commit(ll* w, G1* g, int l,int thread_n) //compute Tk, int version wi
         workerq.Push(i);
     for(int i=0;i<thread_n;i++)
     {
-        thread t(ll_commit_worker,std::ref(Tk),std::ref(g),std::ref(w),colnum,std::ref(W[i])); 
-        t.detach();
+        g_phase_threads.emplace_back(ll_commit_worker,std::ref(Tk),std::ref(g),std::ref(w),colnum,std::ref(W[i]));
     }
     while(!workerq.Empty())
         this_thread::sleep_for (std::chrono::microseconds(10));
     while(endq.Size()!=rownum)
         this_thread::sleep_for (std::chrono::microseconds(10));
-    endq.Clear();
+    endq.Clear(); join_phase_threads();
     assert(endq.Size()==0);
     for(int i=0;i<thread_n;i++)
         delete [] W[i];
@@ -518,6 +561,7 @@ pair<double,double> open(Fr*w,Fr*r,Fr eval,G1&G,G1*g,Fr*L,Fr*R,G1*tk,int l,bool*
     // summing across openings double-counts. Capture the baseline here and
     // charge only this call's delta below.
     double blt_entry = blt_vtime;
+    fs::tr().fr(eval);   // the claimed evaluation precedes the IPA challenges
     int halfl=l/2;
     int rownum=(1<<halfl),colnum=(1<<(l-halfl));
     timer verf;

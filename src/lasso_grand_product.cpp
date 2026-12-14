@@ -137,6 +137,7 @@ GrandProductProof prove_grand_product(const std::vector<F> &v) {
     out.prover_time_s += build_s;
 
     out.claimed_product = layers[0][0];
+    fs::recv(out.claimed_product, fs::MSG_LOOKUP, "gp:product");
 
     std::fprintf(stderr,
         "    [grand_product] L=%d (leaves=%zu), product-tree built in %.3fs\n",
@@ -219,6 +220,11 @@ GrandProductProof prove_grand_product(const std::vector<F> &v) {
             // Verifier: check g(0) + g(1) == current_target, sample t,
             // update target := g(t), append t to w.
             auto t_v0 = std::chrono::high_resolution_clock::now();
+            {
+                F msg[4] = {g0, g1, g2, g3};
+                fs::recv(msg, 4, fs::MSG_SUMCHECK, "gp:sumcheck");
+                g0 = msg[0]; g1 = msg[1]; g2 = msg[2]; g3 = msg[3];
+            }
             if (!(g0 + g1 - current_target).isZero()) {
                 std::cerr << "[grand_product] layer " << k << " round " << round
                           << ": g(0)+g(1) != current_target\n";
@@ -270,6 +276,8 @@ GrandProductProof prove_grand_product(const std::vector<F> &v) {
         F eq_at_w   = eq_tab[0];
         F even_at_w = even_tab[0];
         F odd_at_w  = odd_tab[0];
+        // The prover's two claims V_{k+1}(0, w), V_{k+1}(1, w).
+        fs::recv(even_at_w, odd_at_w, fs::MSG_CLAIM, "gp:layer-claims");
 
         // Verifier-side independent recomputation of eq(z, w) — the
         // sumcheck folded eq alongside the others, but the verifier must
@@ -285,7 +293,7 @@ GrandProductProof prove_grand_product(const std::vector<F> &v) {
                 return out;
             }
             // Final identity at point w.
-            if (!(eq_at_w * even_at_w * odd_at_w - current_target).isZero()) {
+            if (!(eq_check * even_at_w * odd_at_w - current_target).isZero()) {
                 std::cerr << "[grand_product] layer " << k
                           << ": eq·even·odd != reduced target after sumcheck\n";
                 out.sound = false;

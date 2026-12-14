@@ -28,6 +28,7 @@ public:
     vector<linear_poly> tmp_V_mult[2];
     int** mat_val;
     void init();
+    void release_gkr_buffers();
 
     void sumcheckInitAll(const vector<F>::const_iterator &r_0_from_v);
     void sumcheckInit(const F &alpha_0, const F &beta_0);
@@ -63,11 +64,30 @@ public:
     vector<vector<F>> val;        // the output of each gate
     F getCirValue(u8 layer_id, const vector<u32> &ori, u32 u);
     u64 proof_size;
+    u64 input_commit_bytes = 0;   // Hyrax commitment to the circuit input (G1 elements)
     vector<G> gens;
     Commit_return cc;
 
     long long lasso_range_counts = 0;
     static std::vector<u32> lasso_range_indices;
+    // Public offset added to val0[lasso_range_indices[k]] before the range
+    // check, so a signed value x is checked as x + off in [0, 2^64). Shorter
+    // than lasso_range_indices when the trailing entries have offset 0.
+    static std::vector<u64> lasso_range_offsets;
+    // Input-layer cells that every honest witness sets to 1 (the constant
+    // "one" of each gadget). verifier::verifyLasso binds each of them to 1.
+    static std::vector<u32> const_one_indices;
+    // Prover's copy of the statement cells: the public input (public_idx,
+    // public_val) and the cells of the claimed output (output_idx). The
+    // verifier uses its own copies (PublicParams), never these.
+    static std::vector<u32> public_idx;
+    static std::vector<F>   public_val;
+    static std::vector<u32> output_idx;
+    // Prover message: the claimed output y, val0 at output_idx.
+    std::vector<F> claimed_output;
+    // Adversarial-harness state (set only by a malicious prover).
+    static long long forge_fcx_idx;   // FORGE_FCX: input cell of the first product
+    static int       forge_fcx_layer; // FORGE_FCX: layer of the first product
     F execute_real_lasso_lookup_multi_thread(const F &r_point, u32 val_idx);
     F execute_real_lasso_lookup_single_thread(const F &r_point, u32 val_idx);
 
@@ -101,6 +121,11 @@ public:
     double accumulated_lasso_time = 0;
     double initial_commitment_time = 0;
     //========================================
+
+    // Set the claim point the prover uses for the layer below `layer`
+    // (sumcheckInit reads r_u[layer]). Used for the fresh zero-check of a
+    // check-only layer.
+    void setClaimPoint(int layer, const vector<F> &r) { r_u[layer] = r; }
 
 private:
     quadratic_poly sumcheckUpdateEach(const F &previous_random, bool idx);

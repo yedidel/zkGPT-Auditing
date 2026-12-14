@@ -9,6 +9,7 @@
 #include <fstream>
 #include "circuit.h"
 #include "prover.hpp"
+#include "public_params.hpp"
 
 using std::vector;
 using std::tuple;
@@ -62,6 +63,9 @@ public:
                   i64 start_channel, poolType pool_ty);
 
     void create(prover &pr, bool merge);
+    // Verifier setup: build the public parameters from the architecture alone
+    // (no witness for the matrix products, no adversarial hook active).
+    void buildPublic(PublicParams &pp);
     int layer_norm_w_c[30], layer_norm_w_e[30],layer_norm_b_c[30], layer_norm_b_e[30];
     int layer_norm_w_q_start[30],layer_norm_b_q_start[30];
     int layer_norm_c1[30], layer_norm_e1[30], layer_norm_c2[30], layer_norm_e2[30];
@@ -95,7 +99,7 @@ protected:
 
     void calcNormalLayer(const layer &circuit, i64 layer_id,bool output=false);
     void merge_layer(prover &pr,i64 layer_id) ;
-    void checkNormalLayer(const layer &circuit, i64 layer_id,const vector<vector<F> > & vvv);
+    void checkNormalLayer(const layer &circuit, i64 layer_id,vector<vector<F> > & vvv);
 
     void calcDotProdLayer(const layer &circuit, i64 layer_id);
 

@@ -1,15 +1,9 @@
-// lasso-fork: Surge protocol for the 32-bit range-check table.
+// lasso-fork: Surge protocol for the 64-bit range-check table.
 // See lasso_surge.hpp for the protocol summary.
 //
-// NOTE (range expansion): the GPT-2 Softmax dt2 witness is a product of two
-// quantization terms (B² - (A - C)²) whose magnitude can exceed 2^16. In a
-// real run we observed values like 95069 (~17 bits) at val[0], so the
-// 16-bit setting (c=2) used in the first version was too narrow and the
-// honest prover legitimately fell out of range. We now use c=4 with four
-// 8-bit subtables, giving a 32-bit range; this comfortably accommodates all
-// witness values in GPT-2 quantization without changing the per-element
-// soundness story (each subtable lookup still proves an 8-bit fact about
-// one limb of the value).
+// Parameters: c = 4 identity subtables of 2^16 entries each, so every looked-up
+// value is proved to lie in [0, 2^64). Each subtable lookup proves a 16-bit
+// fact about one limb of the value. The range is fixed by the verifier.
 
 #include "lasso_surge.hpp"
 
@@ -99,6 +93,7 @@ namespace {
 // 2^M-sized read/write GPs (the dominant cost on big M).
 constexpr u32 SUB_LOG    = 16;         // log2(N_α) — each subtable has 2^16 entries
 constexpr u32 SUB_N      = 1u << SUB_LOG;
+constexpr u32 SURGE_NUM_SUB = 4;       // c: range is [0, 2^(16c)) = [0, 2^64), fixed by the verifier
 constexpr u32 MAX_NUM_SUB = 8;         // hard cap (8·16 = 128 bits, the
                                        //   maximum convert(Fr) returns).
 // NUM_SUB is chosen at runtime per-call by scanning the witness first for its
@@ -123,8 +118,14 @@ F open_at(F *w, G1 *Tk, G1 *gens_col, G1 blinder, int l,
     int colnum = 1 << (l - halfl);
     F *L = new F[colnum];
     F *R = new F[rownum];
+    // Accounting: the prover's evaluation of w at r (single-threaded, O(l 2^l))
+    // and L, R were outside every timer; charged to prover time (L, R are also
+    // computed by the verifier inside hyrax::open's verifier steps).
+    auto t_ev0 = std::chrono::high_resolution_clock::now();
     brute_force_compute_LR(L, R, r.data(), l);
     F eval = lasso_core::mle_eval(w, r.data(), l);
+    *prover_time_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_ev0).count();
+    fs::recv(eval, fs::MSG_CLAIM, "opening");
 
     // lasso-fork (binding fix): capture the Hyrax opening verdict so callers
     // can REJECT when the opened value does not bind the committed polynomial.
@@ -192,6 +193,11 @@ void sumcheck_product(F *f, F *g, int l, F target,
         *prover_time_s += std::chrono::duration<double>(t_p1 - t_p0).count();
 
         auto t_v0 = std::chrono::high_resolution_clock::now();
+        {
+            F msg[3] = {p0, p1, p2};
+            fs::recv(msg, 3, fs::MSG_SUMCHECK, "sumcheck");
+            p0 = msg[0]; p1 = msg[1]; p2 = msg[2];
+        }
         // Verifier: check p(0) + p(1) == current
         if (!(p0 + p1 - current).isZero()) {
             std::cerr << "[surge] sumcheck_product round " << round
@@ -237,6 +243,7 @@ void sumcheck_product(F *f, F *g, int l, F target,
     *out_f_eval = wf[0];
     *out_g_eval = wg[0];
     *ok = true;
+    fs::recv(*out_f_eval, *out_g_eval, fs::MSG_CLAIM, "sumcheck:final");
 
     // Final consistency: f(r)·g(r) should equal the reduced current.
     if (!((*out_f_eval) * (*out_g_eval) - current).isZero()) {
@@ -255,7 +262,8 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
     using namespace lasso_core;
 
     LassoBenchmark out{};
-    out.variant = "Surge (decomposable, c=4, range-check 32-bit)";
+    out.variant = "Surge (decomposable, c=4, range-check 64-bit)";
+    fs::inbox().context("surge");
     out.sound = true;
     out.num_lookups = (u32)prover::lasso_range_indices.size();
 
@@ -320,91 +328,31 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
     u32 M = 1u << log_M;
     out.log_M = (u32)log_M;
 
-    // (A.0) Pre-scan: find max value to right-size NUM_SUB. Also detect
-    // negative values, which indicate a real soundness violation (the
-    // honest prover should never produce a negative range-check witness).
-    auto t_scan0 = std::chrono::high_resolution_clock::now();
-    __int128 max_val = 0;
-    __int128 max_neg = 0;
-    u32      neg_count = 0;
-    u32      max_neg_k = 0, max_pos_k = 0;
-    for (u32 k = 0; k < out.num_lookups; ++k) {
-        u32 idx = prover::lasso_range_indices[k];
-        if (idx >= p->val[0].size()) {
-            std::cerr << "[lasso_surge] index k=" << k << " (idx=" << idx
-                      << ") out of bounds for val[0] (size "
-                      << p->val[0].size() << ")\n";
-            out.sound = false;
-            return out;
-        }
-        __int128 vv = convert(p->val[0][idx]);
-        if (vv < 0) {
-            ++neg_count;
-            if (-vv > max_neg) { max_neg = -vv; max_neg_k = k; }
-        } else if (vv > max_val) { max_val = vv; max_pos_k = k; }
-    }
-    auto t_scan1 = std::chrono::high_resolution_clock::now();
-
-    if (neg_count > 0) {
-        std::fprintf(stderr,
-            "[lasso_surge] FATAL: %u negative range-check witnesses found "
-            "(largest |v|=%lld at k=%u). The protocol requires non-negative "
-            "values; aborting.\n",
-            neg_count, (long long)max_neg, max_neg_k);
-        out.sound = false;
-        return out;
-    }
-
-    // Compute max bit-width and the smallest NUM_SUB that covers it.
-    int max_bits = 0;
-    {
-        __int128 m = max_val;
-        while (m > 0) { ++max_bits; m >>= 1; }
-        if (max_bits == 0) max_bits = 1;
-    }
-    u32 NUM_SUB = (u32)((max_bits + (int)SUB_LOG - 1) / (int)SUB_LOG);
-    if (NUM_SUB < 1) NUM_SUB = 1;
-    if (NUM_SUB > MAX_NUM_SUB) {
-        std::fprintf(stderr,
-            "[lasso_surge] FATAL: max value at k=%u needs %d bits, exceeds "
-            "MAX_NUM_SUB·SUB_LOG = %u. Aborting.\n",
-            max_pos_k, max_bits, MAX_NUM_SUB * SUB_LOG);
-        out.sound = false;
-        return out;
-    }
+    // lasso-fork (fixed range): the range [0, 2^(c*16)) is a protocol
+    // parameter fixed by the verifier (c = SURGE_NUM_SUB = 4, so [0, 2^64)).
+    // The earlier version let the prover choose c from the witness's largest
+    // value, which let the prover widen the range it is checked against.
+    const u32 NUM_SUB = SURGE_NUM_SUB;
     out.log_N = SUB_LOG * NUM_SUB;
 
-    std::fprintf(stderr,
-        "[lasso_surge] Phase A scan done in %.3f s. max v = %lld (≈%d bits at k=%u)\n",
-        std::chrono::duration<double>(t_scan1 - t_scan0).count(),
-        (long long)max_val, max_bits, max_pos_k);
-    std::fprintf(stderr,
-        "[lasso_surge] Choosing NUM_SUB=%u → table size 2^%u (covers max bit-width)\n",
-        NUM_SUB, (u32)out.log_N);
-    std::fflush(stderr);
-
-    std::fprintf(stderr,
-        "[lasso_surge] Phase A: log_M=%d, M (padded)=%u, NUM_SUB=%u, "
-        "log_N(total)=%u\n",
-        log_M, M, NUM_SUB, (u32)out.log_N);
-    std::fprintf(stderr,
-        "[lasso_surge]          allocating 1 + 2*NUM_SUB = %u vectors of "
-        "%u Fr/u32 each (~%.1f MB total)\n",
-        1 + 2 * NUM_SUB, M,
-        (double)((1 + 2 * NUM_SUB) * M * 32) / (1024.0 * 1024.0));
-    std::fflush(stderr);
+    // Cheating-prover strategies for out-of-range circuit witnesses (used by
+    // the adversarial harness; an honest prover aborts instead):
+    //   LIE_LASSO / NEG_FULL : give the Lasso argument an in-range value with
+    //                          consistent limbs (the value differs from the
+    //                          circuit witness, so only the witness binding
+    //                          in verifier::verifyLasso can reject it).
+    //   NEG_TRUNC            : give the true value but limbs of its low 64
+    //                          bits (the limbs do not recombine to v, so the
+    //                          Surge identity check rejects it).
+    const bool cheat_lie   = adv_is("LIE_LASSO") || adv_is("NEG_FULL");
+    const bool cheat_trunc = adv_is("NEG_TRUNC");
 
     std::vector<F>                v_vec(M, F_ZERO);
     std::vector<std::vector<u32>> dim_arr(NUM_SUB, std::vector<u32>(M, 0));
     std::vector<std::vector<F>>   E_arr  (NUM_SUB, std::vector<F>(M, F_ZERO));
 
-    // Per-subtable weight: weight[α] = LIMB^(NUM_SUB-1-α) where LIMB = 2^SUB_LOG.
-    // Built as a 128-bit accumulator since for the deepest case
-    // (MAX_NUM_SUB=8 with SUB_LOG=16) we have LIMB^7 = 2^112 — too big for
-    // a u64. fr_from_i128 converts a __int128 into Fr via byte-by-byte
-    // decomposition (independent of SUB_LOG; the byte/256 chunking is just
-    // an arithmetic-helper choice for the conversion).
-    auto fr_from_i128 = [](__int128 x) -> F {
+    // weight[α] = LIMB^(NUM_SUB-1-α), LIMB = 2^SUB_LOG.
+    auto fr_from_u64 = [](u64 x) -> F {
         F acc = F_ZERO, base = F_ONE;
         while (x > 0) {
             acc  += base * F((int)(x & 0xff));
@@ -413,39 +361,81 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
         }
         return acc;
     };
-    const __int128 LIMB = ((__int128)1) << SUB_LOG;
-    const __int128 LIMB_MASK = LIMB - 1;
     std::vector<F> weight(NUM_SUB);
     {
-        __int128 w = 1;
-        for (int a = (int)NUM_SUB - 1; a >= 0; --a) {
-            weight[a] = fr_from_i128(w);
-            w *= LIMB;
-        }
+        F w = F_ONE, limb = F((int)SUB_N);
+        for (int a = (int)NUM_SUB - 1; a >= 0; --a) { weight[a] = w; w *= limb; }
     }
 
+    // Reads a field element as an integer in [0, 2^64). Returns false when the
+    // element is outside that range (including "negative" elements p - x).
+    auto fr_to_u64 = [](const F &x, u64 &out_v, u64 &low64) -> bool {
+        uint8_t buf[40] = {0};
+        size_t n = x.getLittleEndian(buf, sizeof(buf));
+        u64 lo = 0;
+        for (int i = 7; i >= 0; --i) lo = (lo << 8) | buf[i];
+        low64 = lo;
+        out_v = lo;
+        for (size_t i = 8; i < sizeof(buf); ++i) if (buf[i]) return false;
+        return n > 0 || x.isZero();
+    };
+
+    u32 n_bad = 0;
+    bool all_small = true;
     for (u32 k = 0; k < out.num_lookups; ++k) {
         u32 idx = prover::lasso_range_indices[k];
-        // Bounds + sign were already validated in the pre-scan above.
-        __int128 vu_128 = convert(p->val[0][idx]);
-        v_vec[k] = fr_from_i128(vu_128);
-        // Limb decomposition, MSB-first into dim_arr. Mask = (1 << SUB_LOG) - 1.
+        if (idx >= p->val[0].size()) {
+            std::cerr << "[lasso_surge] index k=" << k << " (idx=" << idx
+                      << ") out of bounds for val[0] (size "
+                      << p->val[0].size() << ")\n";
+            out.sound = false;
+            out.prover_abort = true;
+            return out;
+        }
+        // The value checked is val0[idx] + off_k (off_k = 2^63 for a signed
+        // range check, 0 otherwise). The verifier subtracts the public offsets
+        // when it binds v back to val0 (verifier::verifyLasso).
+        F x = p->val[0][idx];
+        if (k < prover::lasso_range_offsets.size() && prover::lasso_range_offsets[k]) {
+            const u64 o = prover::lasso_range_offsets[k];
+            if (o == ~0ull) x -= F_ONE;            // check x - 1 >= 0
+            else            x += fr_from_u64(o);
+        }
+        u64 vu = 0, low = 0;
+        bool in_range = fr_to_u64(x, vu, low);
+        if (!in_range) {
+            ++n_bad;
+            if (cheat_lie) {
+                vu = 0;                       // in-range lie with consistent limbs
+                v_vec[k] = F_ZERO;
+            } else if (cheat_trunc) {
+                vu = low;                     // limbs of the low 64 bits ...
+                v_vec[k] = x;                 // ... but the true value as v
+                all_small = false;
+            } else {
+                std::fprintf(stderr,
+                    "[lasso_surge] PROVER ABORT: range witness k=%u (val0[%u]) is "
+                    "outside [0, 2^64); an honest prover cannot produce a proof.\n",
+                    k, idx);
+                out.sound = false;
+                out.prover_abort = true;
+                return out;
+            }
+        } else {
+            v_vec[k] = x;
+        }
         for (u32 a = 0; a < NUM_SUB; ++a) {
             u32 shift = (NUM_SUB - 1 - a) * SUB_LOG;
-            u32 limb = (u32)((vu_128 >> shift) & LIMB_MASK);
+            u32 limb = (u32)((vu >> shift) & (SUB_N - 1));
             dim_arr[a][k] = limb;
             E_arr[a][k]   = F((int)limb);  // identity subtable
         }
-        // Sanity: g(E_0, .., E_{c-1}) must reconstruct v.
-        F recomb = F_ZERO;
-        for (u32 a = 0; a < NUM_SUB; ++a) recomb += E_arr[a][k] * weight[a];
-        if (!(recomb - v_vec[k]).isZero()) {
-            std::cerr << "[lasso_surge] internal: subtable recomposition "
-                         "mismatch at k=" << k << "\n";
-            out.sound = false;
-            return out;
-        }
     }
+    if (n_bad > 0)
+        std::fprintf(stderr,
+            "[adv-test:%s] %u range witnesses outside [0, 2^64); malicious prover "
+            "continues instead of aborting\n", adv_test_mode().c_str(), n_bad);
+    (void)fr_from_u64;
 
     auto t_a1 = std::chrono::high_resolution_clock::now();
     double phase_A_s = std::chrono::duration<double>(t_a1 - t_a0).count();
@@ -486,7 +476,7 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
     //             stored in the same M-sized vector)
     //   * E_α : log2(M)
     //   * read_cts_α : log2(M)
-    //   * final_cts_α : log2(N_α) = SUB_LOG = 8
+    //   * final_cts_α : log2(N_α) = SUB_LOG = 16
     //
     // Generators at log2(M) and log2(N_α) widths are sampled fresh, isolated
     // from p->gens.
@@ -530,17 +520,20 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
     //   separate concern handled by the existing commitInput at the start
     //   of the framework.)
     G1 *Tk_v = nullptr;
-    {
+    if (all_small) {
+        // Fast path: every entry is a 64-bit integer, so commit with the
+        // small-scalar Pippenger routine. Same commitment as the generic path.
         std::vector<ll> v_ll(M, (ll)0);
         for (u32 k = 0; k < out.num_lookups; ++k) {
+            // In-range and LIE entries have v equal to its limbs; TRUNC entries
+            // cleared all_small in Phase A and take the generic path below.
             ll acc = 0;
-            for (u32 a = 0; a < NUM_SUB; ++a) {
-                acc = (acc << SUB_LOG) | (ll)dim_arr[a][k];
-            }
+            for (u32 a = 0; a < NUM_SUB; ++a) acc = (acc << SUB_LOG) | (ll)dim_arr[a][k];
             v_ll[k] = acc;
         }
         Tk_v = prover_commit(v_ll.data(), gens_M.g.data(), log_M, 1);
     }
+    if (!all_small) Tk_v = commit_fr_hyrax(v_vec.data(), gens_M.g.data(), log_M);
 
     // Per-subtable commits: dim_α and E_α (E_α == dim_α since each subtable
     // is the identity, but we commit to both anyway so the discharge code is
@@ -560,6 +553,15 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
         1 + 2 * NUM_SUB, phase_B_s, NUM_SUB);
     std::fflush(stderr);
     out.proof_size_bytes += (u64)((1 + 2 * NUM_SUB) * gens_M.g.size() / 2 * G_BYTE_SIZE);
+    // Transcript: the lookup-vector commitments precede every challenge below.
+    fs::tr().label("surge");
+    fs::tr().u64(out.num_lookups);
+    fs::tr().u64((u64)log_M);
+    absorb_commitment(Tk_v, log_M);
+    for (u32 a = 0; a < NUM_SUB; ++a) {
+        absorb_commitment(Tk_dim[a], log_M);
+        absorb_commitment(Tk_E[a], log_M);
+    }
 
     // -----------------------------------------------------------------------
     // Phase C: memory checking (NUM_SUB times — once per subtable α).
@@ -571,6 +573,9 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
 
     std::vector<MemCheckWitness>          mc_w_arr(NUM_SUB);
     std::vector<lasso_core::MemCheckProof> mc_arr(NUM_SUB);
+    // lasso-fork (commit order): read_cts / final_cts are Hyrax-committed inside
+    // run_memory_check, after they are built and before gamma / tau are sampled.
+    std::vector<G1*> Tk_rd(NUM_SUB, nullptr), Tk_fn(NUM_SUB, nullptr);
 
     auto t_c_start = std::chrono::high_resolution_clock::now();
     for (u32 a = 0; a < NUM_SUB; ++a) {
@@ -586,7 +591,29 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
         in.E = &E_arr[a];
         in.log_N = (int)SUB_LOG;
         in.log_M = log_M;
-        mc_arr[a] = run_memory_check(in, mc_w_arr[a]);
+        mc_arr[a] = run_memory_check(in, mc_w_arr[a], [&](MemCheckWitness &w) {
+            // adv-test:WRONG-CTS / WRONG-FN: tamper a counter before it is
+            // committed. The grand-product identity must then fail.
+            if (a == 0 && adv_is("WRONG-CTS") && M > 1) {
+                u32 k = adv_random_index(M, 1);
+                w.read_cts[k] = w.read_cts[k] + F_ONE;
+                std::fprintf(stderr, "[adv-test:WRONG-CTS] Tampered read_cts[a=0][k=%u] += 1 "
+                             "before commit (seed=%u)\n", k, adv_seed_value());
+            }
+            if (a == 0 && adv_is("WRONG-FN") && SUB_N > 1) {
+                u32 j = adv_random_index((u32)SUB_N, 1);
+                w.final_cts[j] = w.final_cts[j] + F_ONE;
+                std::fprintf(stderr, "[adv-test:WRONG-FN] Tampered final_cts[a=0][j=%u] += 1 "
+                             "before commit (seed=%u)\n", j, adv_seed_value());
+            }
+            auto t_cm0 = std::chrono::high_resolution_clock::now();
+            Tk_rd[a] = commit_fr_hyrax(w.read_cts.data(), gens_M.g.data(), log_M);
+            Tk_fn[a] = commit_fr_hyrax(w.final_cts.data(), gens_N.g.data(), (int)SUB_LOG);
+            absorb_commitment(Tk_rd[a], log_M);
+            absorb_commitment(Tk_fn[a], (int)SUB_LOG);
+            out.prover_time_s += std::chrono::duration<double>(
+                std::chrono::high_resolution_clock::now() - t_cm0).count();
+        });
 
         auto t_a1 = std::chrono::high_resolution_clock::now();
         std::fprintf(stderr,
@@ -621,38 +648,6 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
         return out;
     }
 
-    // lasso-fork (adv-test:WRONG-CTS): tamper with read_cts AFTER memcheck
-    // built it but BEFORE we commit. The Hyrax commit captures the tampered
-    // value, but the GKR final-claim was computed from the honest state, so
-    // discharge in Phase E will report a final-claim mismatch.
-    if (adv_is("WRONG-CTS") && M > 1) {
-        u32 k = adv_random_index(M, 1);
-        mc_w_arr[0].read_cts[k] = mc_w_arr[0].read_cts[k] + F_ONE;
-        std::fprintf(stderr,
-            "[adv-test:WRONG-CTS] Tampered read_cts[a=0][k=%u] += 1 between "
-            "memcheck and commit (seed=%u)\n", k, adv_seed_value());
-        std::fflush(stderr);
-    }
-
-    // lasso-fork (adv-test:WRONG-FN): symmetric to WRONG-CTS but on
-    // final_cts. Discharge of the gp_final multiset must fail.
-    if (adv_is("WRONG-FN") && SUB_N > 1) {
-        u32 j = adv_random_index((u32)SUB_N, 1);
-        mc_w_arr[0].final_cts[j] = mc_w_arr[0].final_cts[j] + F_ONE;
-        std::fprintf(stderr,
-            "[adv-test:WRONG-FN] Tampered final_cts[a=0][j=%u] += 1 between "
-            "memcheck and commit (seed=%u)\n", j, adv_seed_value());
-        std::fflush(stderr);
-    }
-
-    // Commit to read_cts_α (length M) and final_cts_α (length N_α) for each α.
-    std::vector<G1*> Tk_rd(NUM_SUB), Tk_fn(NUM_SUB);
-    for (u32 a = 0; a < NUM_SUB; ++a) {
-        Tk_rd[a] = commit_fr_hyrax(mc_w_arr[a].read_cts.data(),
-                                   gens_M.g.data(), log_M);
-        Tk_fn[a] = commit_fr_hyrax(mc_w_arr[a].final_cts.data(),
-                                   gens_N.g.data(), (int)SUB_LOG);
-    }
     out.proof_size_bytes += (u64)(NUM_SUB * gens_M.g.size() / 2 * G_BYTE_SIZE);
     out.proof_size_bytes += (u64)(NUM_SUB * gens_N.g.size() / 2 * G_BYTE_SIZE);
 
@@ -700,7 +695,9 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
     std::fflush(stderr);
 
     std::vector<F> z_z = random_field_vector(log_M);
+    auto t_vz0 = std::chrono::high_resolution_clock::now();   // accounting: prover evaluation, was untimed
     F v_at_zz = mle_eval(v_vec.data(), z_z.data(), log_M);
+    out.prover_time_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_vz0).count();
     std::fprintf(stderr,
         "[lasso_surge]   z_z[0]=%s (random)   v(z_z)=%s\n",
         z_z.empty() ? "<empty>" : z_z[0].getStr(10).substr(0, 16).c_str(),
@@ -724,19 +721,27 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
                      "claimed v(z_z); refusing the proof.\n";
         out.sound = false;
     }
+    // lasso-fork (witness binding): export z_z and the opened v(z_z). The
+    // verifier ties v(z_z) to sum_k eq(z_z,k) * val0[idx_k] inside the
+    // input-layer sumcheck (verifier::verifyLasso).
+    out.bind_point = z_z;
+    out.bind_val0  = v_open;
+    out.has_bind   = true;
 
     // Per-subtable partial sums S_α and main-identity check.
     auto eq_z = eq_table(z_z.data(), log_M);
     std::vector<F> S_arr(NUM_SUB, F_ZERO);
-    F lhs_check = F_ZERO;
     for (u32 a = 0; a < NUM_SUB; ++a) {
         F &S = S_arr[a];
         for (u32 k = 0; k < M; ++k) S += eq_z[k] * E_arr[a][k];
-        lhs_check += weight[a] * S;
     }
-    if (!(lhs_check - v_at_zz).isZero()) {
-        std::cerr << "[lasso_surge] internal Surge identity wrong before "
-                     "sumcheck (likely a v / E_α mismatch)\n";
+    // The verifier receives S_α and checks sum_α weight[α] * S_α = v(z_z),
+    // the value opened from C_v above.
+    fs::recv(S_arr.data(), NUM_SUB, fs::MSG_LOOKUP, "partial-sums");
+    F lhs_check = F_ZERO;
+    for (u32 a = 0; a < NUM_SUB; ++a) lhs_check += weight[a] * S_arr[a];
+    if (!(lhs_check - v_open).isZero()) {
+        std::cerr << "[lasso_surge] Surge identity sum_a weight[a] * S_a != v(z_z)\n";
         out.sound = false;
     }
 
@@ -947,10 +952,12 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
 
     // Pre-materialise the Fr-typed mirror of dim_arr so the discharge lambda
     // can open them via Hyrax (Hyrax openings work on Fr*).
+    auto t_df0 = std::chrono::high_resolution_clock::now();   // accounting: prover data preparation, was untimed
     std::vector<std::vector<F>> dim_f(NUM_SUB, std::vector<F>(M, F_ZERO));
     for (u32 a = 0; a < NUM_SUB; ++a)
         for (u32 k = 0; k < M; ++k)
             dim_f[a][k] = F((int)dim_arr[a][k]);
+    out.prover_time_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_df0).count();
 
     bool any_disch_fail = false;
     for (u32 a = 0; a < NUM_SUB; ++a) {
@@ -991,7 +998,7 @@ lasso_core::LassoBenchmark run_range_check(prover *p) {
 
     std::printf("\n================================================\n");
     std::printf("        SURGE LASSO RANGE-CHECK REPORT\n");
-    std::printf("        (decomposable, c=4, 32-bit identity)\n");
+    std::printf("        (decomposable, c=4, 16-bit identity subtables)\n");
     std::printf("================================================\n");
     std::printf("Lookup vector raw length:       %u\n", out.num_lookups);
     std::printf("Padded length (2^log_M):        %u\n", 1u << out.log_M);

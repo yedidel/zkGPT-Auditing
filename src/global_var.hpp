@@ -44,7 +44,7 @@ typedef G1 G;
 #define F_ONE (Fr::one())
 #define F_ZERO (Fr(0))
 
-#define F_BYTE_SIZE 16
+#define F_BYTE_SIZE 32   // BN254 scalar-field element (was 16)
 #define G_BYTE_SIZE 32
 
 template <typename T>

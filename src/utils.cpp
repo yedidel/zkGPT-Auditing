@@ -1,3 +1,5 @@
+#include <thread>
+#include <vector>
 //
 // Created by 69029 on 3/9/2021.
 //
@@ -55,6 +57,12 @@ void initHalfTable(vector<F> &beta_f, vector<F> &beta_s, const vector<F>::const_
 
 
 static ThreadSafeQueue<int> workerq,endq;
+static std::vector<std::thread> g_phase_threads;   // workers of the current phase
+static void join_phase_threads() {
+    for (auto &th : g_phase_threads) if (th.joinable()) th.join();
+    g_phase_threads.clear();
+}
+
 void initBetaTable_worker(vector<F> &beta_g,vector<F> &beta_f,vector<F> &beta_s,int*&L,int*&R,int first_half,int mask_fhalf)
 {
     int idx;
@@ -114,14 +122,13 @@ void initBetaTable(vector<F> &beta_g, u8 gLength, const vector<F>::const_iterato
             }
             for(int j=0;j<thd;j++)
             {
-                thread t(initBetaTable_worker,std::ref(beta_g),std::ref(beta_f),std::ref(beta_s),std::ref(L),std::ref(R),first_half,mask_fhalf); 
-                t.detach();
+                g_phase_threads.emplace_back(initBetaTable_worker,std::ref(beta_g),std::ref(beta_f),std::ref(beta_s),std::ref(L),std::ref(R),first_half,mask_fhalf);
             }
             while(!workerq.Empty())
                 this_thread::sleep_for (std::chrono::microseconds(10));
             while(endq.Size()!=(1<<k))
                 this_thread::sleep_for (std::chrono::microseconds(10));
-            endq.Clear();
+            endq.Clear(); join_phase_threads();
         }
     } else for (u32 i = 0; i < (1ULL << gLength); ++i)
         beta_g[i].clear();
@@ -146,14 +153,13 @@ void initBetaTable(vector<F> &beta_g, u8 gLength, const vector<F>::const_iterato
             }
             for(int j=0;j<thd;j++)
             {
-                thread t(initBetaTable_worker2,std::ref(beta_g),std::ref(beta_f),std::ref(beta_s),std::ref(L),std::ref(R),first_half,mask_fhalf); 
-                t.detach();
+                g_phase_threads.emplace_back(initBetaTable_worker2,std::ref(beta_g),std::ref(beta_f),std::ref(beta_s),std::ref(L),std::ref(R),first_half,mask_fhalf);
             }
             while(!workerq.Empty())
                 this_thread::sleep_for (std::chrono::microseconds(10));
             while(endq.Size()!=(1<<k))
                 this_thread::sleep_for (std::chrono::microseconds(10));
-            endq.Clear();
+            endq.Clear(); join_phase_threads();
         }
 }
 
@@ -187,14 +193,13 @@ void initBetaTable(vector<F> &beta_g, u8 gLength, const vector<F>::const_iterato
             }
             for(int j=0;j<thd;j++)
             {
-                thread t(initBetaTable_worker,std::ref(beta_g),std::ref(beta_f),std::ref(beta_s),std::ref(L),std::ref(R),first_half,mask_fhalf); 
-                t.detach();
+                g_phase_threads.emplace_back(initBetaTable_worker,std::ref(beta_g),std::ref(beta_f),std::ref(beta_s),std::ref(L),std::ref(R),first_half,mask_fhalf);
             }
             while(!workerq.Empty())
                 this_thread::sleep_for (std::chrono::microseconds(10));
             while(endq.Size()!=(1<<k))
                 this_thread::sleep_for (std::chrono::microseconds(10));
-            endq.Clear();
+            endq.Clear(); join_phase_threads();
         }
     } 
     else for (u32 i = 0; i < (1ULL << gLength); ++i)

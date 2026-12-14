@@ -1,6 +1,6 @@
 // lasso-fork: c=1 (unstructured) Lasso for the Softmax exponentiation table.
 //
-// Per Bing-Jyue's guidance: tables that are not "structured" — i.e. tables
+// Tables that are not "structured" — i.e. tables
 // whose MLE has no closed-form O(log N) evaluation — must be handled with
 // c=1 in the Lasso prover. There is no subtable decomposition; instead the
 // table itself is committed as a polynomial and opened at a single random

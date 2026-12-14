@@ -69,8 +69,14 @@ F open_at(F *w, G1 *Tk, G1 *gens_col, G1 blinder, int l,
     int colnum = 1 << (l - halfl);
     F *L = new F[colnum];
     F *R = new F[rownum];
+    // Accounting: the prover's evaluation of w at r (single-threaded, O(l 2^l))
+    // and L, R were outside every timer; charged to prover time (L, R are also
+    // computed by the verifier inside hyrax::open's verifier steps).
+    auto t_ev0 = std::chrono::high_resolution_clock::now();
     brute_force_compute_LR(L, R, r.data(), l);
     F eval = lasso_core::mle_eval(w, r.data(), l);
+    *prover_time_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_ev0).count();
+    fs::recv(eval, fs::MSG_CLAIM, "opening");
 
     // lasso-fork (binding fix): Release-active Hyrax binding verdict.
     bool bind_ok = false;
@@ -130,6 +136,11 @@ void sumcheck_product(F *f, F *g, int l, F target,
         *prover_time_s += std::chrono::duration<double>(t_p1 - t_p0).count();
 
         auto t_v0 = std::chrono::high_resolution_clock::now();
+        {
+            F msg[3] = {p0, p1, p2};
+            fs::recv(msg, 3, fs::MSG_SUMCHECK, "sumcheck");
+            p0 = msg[0]; p1 = msg[1]; p2 = msg[2];
+        }
         if (!(p0 + p1 - current).isZero()) {
             std::cerr << "[unstructured] sumcheck round " << round
                       << ": p(0)+p(1) != current\n";
@@ -170,6 +181,7 @@ void sumcheck_product(F *f, F *g, int l, F target,
     *out_f_eval = wf[0];
     *out_g_eval = wg[0];
     *ok = true;
+    fs::recv(*out_f_eval, *out_g_eval, fs::MSG_CLAIM, "sumcheck:final");
 
     if (!((*out_f_eval) * (*out_g_eval) - current).isZero()) {
         std::cerr << "[unstructured] sumcheck final f(r)·g(r) != reduced\n";
@@ -187,6 +199,7 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
 
     LassoBenchmark out{};
     out.variant = "Unstructured Lasso (c=1, exp table)";
+    fs::inbox().context("exp");
     out.sound = true;
     out.num_lookups = (u32)pairs.size();
 
@@ -245,33 +258,59 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
     std::vector<u32> dim(M, 0);
     std::vector<F>   E_f(M, T_padded[0]);  // pad with T[0] for memcheck consistency
 
+    // Cheating-prover strategies for a circuit witness whose (t, E) pair is
+    // not in the table (adversarial harness only; an honest prover aborts):
+    //   EXP_LIE   : give the Lasso argument E = T[t] instead of the circuit's E.
+    //               Only the witness binding in verifier::verifyLasso rejects it.
+    //   EXP_TABLE : keep the circuit's E and run the memory check against a
+    //               modified table T' with T'[t] = E. Only the verifier's own
+    //               evaluation of the PUBLIC table rejects it.
+    const bool cheat_lie   = adv_is("EXP_LIE");
+    const bool cheat_table = adv_is("EXP_TABLE");
+    std::vector<F> T_cheat;            // used only by EXP_TABLE
+    if (cheat_table) T_cheat = T_padded;
+    u32 n_bad = 0;
+
     for (u32 k = 0; k < out.num_lookups; ++k) {
         const auto &p_pair = pairs[k];
         if (p_pair.t_idx >= p->val[0].size() ||
             p_pair.E_idx >= p->val[0].size()) {
             std::cerr << "[lasso_unstructured] pair index out of bounds\n";
             out.sound = false;
+            out.prover_abort = true;
             return out;
         }
         __int128 t_val = convert(p->val[0][p_pair.t_idx]);
         if (t_val < 0 || t_val >= (__int128)N) {
-            std::cerr << "[lasso_unstructured] t_idx value " << (long long)t_val
+            std::cerr << "[lasso_unstructured] PROVER ABORT: t value " << (long long)t_val
                       << " outside [0, " << N << ")\n";
             out.sound = false;
+            out.prover_abort = true;
             return out;
         }
         u32 t_u = (u32)t_val;
         F   E_v = p->val[0][p_pair.E_idx];
-        // Sanity (honest prover): E should equal table[t].
         if (!(E_v - T_padded[t_u]).isZero()) {
-            std::cerr << "[lasso_unstructured] honest-prover sanity FAILED at "
-                         "pair " << k << " (E != T[t])\n";
-            out.sound = false;
-            return out;
+            ++n_bad;
+            if (cheat_lie) {
+                E_v = T_padded[t_u];
+            } else if (cheat_table) {
+                T_cheat[t_u] = E_v;
+            } else {
+                std::cerr << "[lasso_unstructured] PROVER ABORT: pair " << k
+                          << " has E != T[t]; an honest prover cannot produce a proof\n";
+                out.sound = false;
+                out.prover_abort = true;
+                return out;
+            }
         }
         dim[k] = t_u;
         E_f[k] = E_v;
     }
+    if (n_bad > 0)
+        std::fprintf(stderr,
+            "[adv-test:%s] %u exp pairs not in the table; malicious prover continues\n",
+            adv_test_mode().c_str(), n_bad);
 
     auto t_a1 = std::chrono::high_resolution_clock::now();
     double phase_A_s = std::chrono::duration<double>(t_a1 - t_a0).count();
@@ -301,43 +340,39 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
     std::vector<F> E_local(E_f);  // commit_fr_hyrax mutates? No — but be safe.
     G1 *Tk_E = commit_fr_hyrax(E_local.data(), gens_M.g.data(), log_M);
 
-    std::vector<F> T_local(T_padded);
-
-    // lasso-fork (adv-test:WRONG-T-EXP): tamper with one entry of T_local
-    // BEFORE the Hyrax commit. Spice memory checking still sees the
-    // honest T_padded (its const& parameter), so the init / final
-    // multisets capture the ORIGINAL T values; the commit on T_local
-    // captures the tampered values. In Phase E discharge, the open of
-    // Tk_T returns the tampered MLE, but mc.gp_init.final_claim comes
-    // from the honest-T multiset, so the leaf reconstruction must
-    // mismatch -- graceful rejection without firing a Hyrax binding
-    // assertion.
+    // lasso-fork (adv-test:WRONG-T-EXP): the prover runs the memory check
+    // against a table with one entry changed. The exp table is public, and
+    // the verifier evaluates its multilinear extension itself in Phase E (the
+    // prover no longer commits to T), so the init / final leaf checks reject.
     if (adv_is("WRONG-T-EXP") && N > 1) {
         u32 j = adv_random_index((u32)N, 1);
-        T_local[j] = T_local[j] + F_ONE;
+        if (T_cheat.empty()) T_cheat = T_padded;
+        T_cheat[j] = T_cheat[j] + F_ONE;
         std::fprintf(stderr,
-            "[adv-test:WRONG-T-EXP] Tampered T_local[%u] += 1 before Hyrax "
-            "commit (seed=%u)\n", j, adv_seed_value());
+            "[adv-test:WRONG-T-EXP] Prover's table entry T[%u] += 1 "
+            "(seed=%u)\n", j, adv_seed_value());
         std::fflush(stderr);
     }
-
-    G1 *Tk_T = commit_fr_hyrax(T_local.data(), gens_N.g.data(), log_N);
 
     auto t_b1 = std::chrono::high_resolution_clock::now();
     double phase_B_s = std::chrono::duration<double>(t_b1 - t_b0).count();
     out.prover_time_s += phase_B_s;
     std::fprintf(stderr,
-        "[lasso_unstructured] Phase B done: 3 commits (dim, E, T) in %.3f s\n",
+        "[lasso_unstructured] Phase B done: 2 commits (dim, E) in %.3f s\n",
         phase_B_s);
     std::fflush(stderr);
-    out.proof_size_bytes += (u64)(3 * gens_M.g.size() / 2 * G_BYTE_SIZE);
-    out.proof_size_bytes += (u64)(gens_N.g.size() / 2 * G_BYTE_SIZE);
+    out.proof_size_bytes += (u64)(2 * gens_M.g.size() / 2 * G_BYTE_SIZE);
+    fs::tr().label("exp-lookup");
+    fs::tr().u64(out.num_lookups);
+    fs::tr().u64((u64)log_M);
+    absorb_commitment(Tk_dim, log_M);
+    absorb_commitment(Tk_E, log_M);
 
     // -----------------------------------------------------------------------
     // Phase C: Spice memory checking on (T, dim, E).
     // -----------------------------------------------------------------------
     MemCheckInputs in;
-    in.T = &T_padded;
+    in.T = T_cheat.empty() ? &T_padded : &T_cheat;
     in.dim = &dim;
     in.E = &E_f;
     in.log_N = log_N;
@@ -349,7 +384,17 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
         "(M=%u, N=%u)…\n", M, N);
     std::fflush(stderr);
     MemCheckWitness mc_w;
-    auto mc = run_memory_check(in, mc_w);
+    G1 *Tk_rd = nullptr, *Tk_fn = nullptr;
+    auto mc = run_memory_check(in, mc_w, [&](MemCheckWitness &w) {
+        // lasso-fork (commit order): commit the counters before gamma / tau.
+        auto t_cm0 = std::chrono::high_resolution_clock::now();
+        Tk_rd = commit_fr_hyrax(w.read_cts.data(), gens_M.g.data(), log_M);
+        Tk_fn = commit_fr_hyrax(w.final_cts.data(), gens_N.g.data(), log_N);
+        absorb_commitment(Tk_rd, log_M);
+        absorb_commitment(Tk_fn, log_N);
+        out.prover_time_s += std::chrono::duration<double>(
+            std::chrono::high_resolution_clock::now() - t_cm0).count();
+    });
     auto t_c1 = std::chrono::high_resolution_clock::now();
     std::fprintf(stderr,
         "[lasso_unstructured] Phase C done in %.3f s, sound=%s. "
@@ -367,12 +412,10 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
     if (!mc.sound) {
         std::cerr << "[lasso_unstructured] memory check failed\n";
         out.sound = false;
-        delete[] Tk_dim; delete[] Tk_E; delete[] Tk_T;
+        delete[] Tk_dim; delete[] Tk_E; delete[] Tk_rd; delete[] Tk_fn;
         return out;
     }
 
-    G1 *Tk_rd = commit_fr_hyrax(mc_w.read_cts.data(), gens_M.g.data(), log_M);
-    G1 *Tk_fn = commit_fr_hyrax(mc_w.final_cts.data(), gens_N.g.data(), log_N);
     out.proof_size_bytes += (u64)(gens_M.g.size() / 2 * G_BYTE_SIZE);
     out.proof_size_bytes += (u64)(gens_N.g.size() / 2 * G_BYTE_SIZE);
 
@@ -388,7 +431,32 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
     std::fflush(stderr);
 
     std::vector<F> z_z = random_field_vector(log_M);
+    auto t_ez0 = std::chrono::high_resolution_clock::now();   // accounting: prover evaluation, was untimed
     F E_at_zz = mle_eval(E_f.data(), z_z.data(), log_M);
+    out.prover_time_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_ez0).count();
+
+    // lasso-fork (witness binding): open the committed dim and E at z_z and
+    // export them. verifier::verifyLasso ties dim(z_z) and E(z_z) to the
+    // circuit witness entries val0[t_idx_k] and val0[E_idx_k].
+    {
+        bool bind_ok = true;
+        auto t_dz0 = std::chrono::high_resolution_clock::now();   // accounting: prover data preparation, was untimed
+        std::vector<F> dim_fz(M);
+        for (u32 k = 0; k < M; ++k) dim_fz[k] = F((int)dim[k]);
+        out.prover_time_s += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_dz0).count();
+        F dim_open = open_at(dim_fz.data(), Tk_dim, gens_M.g.data(), gens_M.blinder,
+                             log_M, z_z, &out.proof_size_bytes, &out.prover_time_s,
+                             &out.verifier_time_s, &bind_ok);
+        F E_open = open_at(E_f.data(), Tk_E, gens_M.g.data(), gens_M.blinder,
+                           log_M, z_z, &out.proof_size_bytes, &out.prover_time_s,
+                           &out.verifier_time_s, &bind_ok);
+        if (!bind_ok) out.sound = false;
+        out.bind_point = z_z;
+        out.bind_val0  = dim_open;
+        out.bind_val1  = E_open;
+        out.has_bind   = true;
+        E_at_zz = E_open;
+    }
     std::fprintf(stderr,
         "[lasso_unstructured]   z_z[0]=%s   E(z_z)=%s\n",
         z_z.empty() ? "<empty>" : z_z[0].getStr(10).substr(0, 16).c_str(),
@@ -398,9 +466,11 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
     auto eq_z = eq_table(z_z.data(), log_M);
     F S_check = F_ZERO;
     for (u32 k = 0; k < M; ++k) S_check += eq_z[k] * E_f[k];
+    // The verifier receives the sumcheck target and checks it against the
+    // value E(z_z) opened from C_E above.
+    fs::recv(S_check, fs::MSG_LOOKUP, "target");
     if (!(S_check - E_at_zz).isZero()) {
-        std::cerr << "[lasso_unstructured] internal: E(z_z) != Σ eq·E (likely "
-                     "a bookkeeping bug)\n";
+        std::cerr << "[lasso_unstructured] sumcheck target != E(z_z)\n";
         out.sound = false;
     }
 
@@ -422,7 +492,7 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
     std::fflush(stderr);
     if (!ok) {
         out.sound = false;
-        delete[] Tk_dim; delete[] Tk_E; delete[] Tk_T;
+        delete[] Tk_dim; delete[] Tk_E;
         delete[] Tk_rd; delete[] Tk_fn;
         return out;
     }
@@ -485,16 +555,20 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
 
     // lasso-fork (binding fix): each check now threads a Release-active Hyrax
     // binding flag; a committed opening that does not bind rejects the discharge.
+    // lasso-fork (public table): T~(z) is computed by the verifier from the
+    // public table, O(N) field operations, charged to verifier time.
+    auto public_T_at = [&](const std::vector<F> &z) {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        F v = mle_eval(T_padded.data(), z.data(), (int)z.size());
+        out.verifier_time_s += std::chrono::duration<double>(
+            std::chrono::high_resolution_clock::now() - t0).count();
+        return v;
+    };
+
     auto check_init = [&]() {
-        bool bind_ok = true;
         std::vector<F> z = mc.gp_init.final_point;
         F J  = lasso_core::integer_index_mle(z.data(), (int)z.size());
-        F Tv = open_at(T_local.data(), Tk_T, gens_N.g.data(),
-                       gens_N.blinder, log_N, z,
-                       &out.proof_size_bytes,
-                       &out.prover_time_s,
-                       &out.verifier_time_s, &bind_ok);
-        if (!bind_ok) return false;
+        F Tv = public_T_at(z);
         F leaf = gamma - (J + tau * Tv + tau_sq * F_ZERO);
         if (!(leaf - mc.gp_init.final_claim).isZero()) {
             std::cerr << "[lasso_unstructured] init multiset mismatch\n";
@@ -507,11 +581,7 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
         bool bind_ok = true;
         std::vector<F> z = mc.gp_final.final_point;
         F J  = lasso_core::integer_index_mle(z.data(), (int)z.size());
-        F Tv = open_at(T_local.data(), Tk_T, gens_N.g.data(),
-                       gens_N.blinder, log_N, z,
-                       &out.proof_size_bytes,
-                       &out.prover_time_s,
-                       &out.verifier_time_s, &bind_ok);
+        F Tv = public_T_at(z);
         F fnv = open_at(mc_w.final_cts.data(), Tk_fn, gens_N.g.data(),
                         gens_N.blinder, log_N, z,
                         &out.proof_size_bytes,
@@ -608,7 +678,7 @@ lasso_core::LassoBenchmark run_exp_lookup(prover *p,
     // -----------------------------------------------------------------------
     // Cleanup + accounting.
     // -----------------------------------------------------------------------
-    delete[] Tk_dim; delete[] Tk_E; delete[] Tk_T;
+    delete[] Tk_dim; delete[] Tk_E;
     delete[] Tk_rd;  delete[] Tk_fn;
 
     p->proof_size           += out.proof_size_bytes;

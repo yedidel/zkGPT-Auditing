@@ -1,10 +1,21 @@
+#include <thread>
+#include <vector>
 #include "prover.hpp"
 #include <iostream>
+#include <cstdlib>
 #include <utils.hpp>
+#include "transcript.hpp"
 
 #include <omp.h>
 #pragma omp declare reduction(+: F: omp_out += omp_in) initializer(omp_priv = F_ZERO)
 std::vector<u32> prover::lasso_range_indices;
+std::vector<u64> prover::lasso_range_offsets;
+std::vector<u32> prover::const_one_indices;
+std::vector<u32> prover::public_idx;
+std::vector<F>   prover::public_val;
+std::vector<u32> prover::output_idx;
+long long        prover::forge_fcx_idx = -1;
+int              prover::forge_fcx_layer = -1;
 // lasso-fork: storage for the c=1 exp-table lookup pairs and the static
 // table itself (cast into the field and zero-padded). Populated by
 // neuralNetwork::compute_e_table() and the Softmax checker, consumed by
@@ -16,6 +27,12 @@ int                                prover::exp_table_log_size = 0;
 
 static vector<F> beta_gs, beta_u;
 using namespace mcl::bn;
+
+// Adversarial harness: env var as an int, or -1 when unset.
+static int forge_env_int(const char *name) {
+    const char *e = std::getenv(name);
+    return e ? std::atoi(e) : -1;
+}
 using std::unique_ptr;
 
 linear_poly interpolate(const F &zero_v, const F &one_v) 
@@ -32,18 +49,38 @@ void prover::init()
     proof_size = 0;
     r_u.resize(C.size + 1);
     r_v.resize(C.size + 1);
-    const int SIZE=28;  
-    V_mult[0].resize(1<<SIZE);
-    V_mult[1].resize(1<<SIZE);
-    mult_array[0].resize(1<<SIZE);
-    mult_array[1].resize(1<<SIZE);
-    tmp_V_mult[0].resize(1<<SIZE);
-    tmp_V_mult[1].resize(1<<SIZE);
-    tmp_mult_array[0].resize(1<<SIZE);
-    tmp_mult_array[1].resize(1<<SIZE);
-    lasso_mult_v.resize(1<<SIZE);
-    for(int i=0;i<(1<<SIZE);i++)
-        lasso_mult_v[i]=0;
+    // Sumcheck tables sized by the circuit: index b = 0 holds the input-layer
+    // values a layer reads (1 << bit_length_u/v[0]), b = 1 the layer below.
+    // The halving step writes into tmp_* only for tables of at least 2^15.
+    // lasso_mult_v covers the padded input layer.
+    int bl[2] = {1, 1};
+    for (int i = 1; i < C.size; ++i)
+        for (int b = 0; b < 2; ++b) {
+            if (~C.circuit[i].bit_length_u[b]) bl[b] = max(bl[b], (int)C.circuit[i].bit_length_u[b]);
+            if (~C.circuit[i].bit_length_v[b]) bl[b] = max(bl[b], (int)C.circuit[i].bit_length_v[b]);
+        }
+    for (int b = 0; b < 2; ++b) {
+        V_mult[b].resize(1ULL << bl[b]);
+        mult_array[b].resize(1ULL << bl[b]);
+        tmp_V_mult[b].resize(1ULL << (bl[b] - 1));
+        tmp_mult_array[b].resize(1ULL << (bl[b] - 1));
+    }
+    lasso_mult_v.assign(1ULL << C.circuit[0].bit_length, F_ZERO);
+    fprintf(stderr, "[prover] sumcheck tables 2^%d / 2^%d, input layer 2^%d\n",
+            bl[0], bl[1], (int)C.circuit[0].bit_length);
+}
+
+// The GKR layer tables and the values of layers 1.. are not read after the
+// layer sumchecks; the input-layer combine reads val[0] and lasso_mult_v only.
+void prover::release_gkr_buffers()
+{
+    for (int b = 0; b < 2; ++b) {
+        vector<linear_poly>().swap(V_mult[b]);
+        vector<linear_poly>().swap(mult_array[b]);
+        vector<linear_poly>().swap(tmp_V_mult[b]);
+        vector<linear_poly>().swap(tmp_mult_array[b]);
+    }
+    for (size_t i = 1; i < val.size(); ++i) vector<F>().swap(val[i]);
 }
 
 /**
@@ -77,8 +114,26 @@ void prover::sumcheckInit(const F &alpha_0, const F &beta_0)
     r_1 = r_v[sumcheck_id].begin();
     --sumcheck_id;
     prove_timer.stop();
+    // FORGE_FCX: the first matrix product reads its input from val0. The
+    // malicious prover shows it X' (one cell + 1, the X its output was computed
+    // from) and restores the committed X before the layers below read the cell.
+    if (forge_fcx_idx >= 0 && forge_fcx_idx < (long long)val[0].size()) {
+        if ((int)sumcheck_id == forge_fcx_layer) {
+            val[0][forge_fcx_idx] = val[0][forge_fcx_idx] + F_ONE;
+            fprintf(stderr, "[FORGE_FCX] layer %d: matrix product reads val0[%lld] + 1\n", (int)sumcheck_id, forge_fcx_idx);
+        } else if ((int)sumcheck_id == forge_fcx_layer - 1) {
+            val[0][forge_fcx_idx] = val[0][forge_fcx_idx] - F_ONE;
+            forge_fcx_idx = -1;
+        }
+    }
 }
 static ThreadSafeQueue<int> workerq,endq;
+static std::vector<std::thread> g_phase_threads;   // workers of the current phase
+static void join_phase_threads() {
+    for (auto &th : g_phase_threads) if (th.joinable()) th.join();
+    g_phase_threads.clear();
+}
+
 
 void sc_phase1_uni_worker(vector<uniGate> &beg, std::vector<linear_poly> (&mult_array)[2],vector<F>& beta_g, vector<F>& beta_u,int*&L,int*&R) //F*& uni_value, layer &cur_layer,
 {
@@ -177,14 +232,13 @@ void prover::sumcheckInitPhase1(const F &relu_rou_0)
         }
         for(int i=0;i<thd;i++)
         {
-            thread t(sc_phase1_uni_worker, std::ref(cur.uni_gates),std::ref(mult_array),std::ref(beta_g),std::ref(beta_u),std::ref(L),std::ref(R)); 
-            t.detach();
+            g_phase_threads.emplace_back(sc_phase1_uni_worker, std::ref(cur.uni_gates),std::ref(mult_array),std::ref(beta_g),std::ref(beta_u),std::ref(L),std::ref(R));
         }
         while(!workerq.Empty())
             this_thread::sleep_for (std::chrono::microseconds(1));
         while(endq.Size()!=cur.uni_interval.size())
             this_thread::sleep_for (std::chrono::microseconds(1));
-        endq.Clear();
+        endq.Clear(); join_phase_threads();
     }
     else for (auto &gate: cur.uni_gates) 
         {
@@ -203,14 +257,13 @@ void prover::sumcheckInitPhase1(const F &relu_rou_0)
         }
         for(int i=0;i<thd;i++)
         {
-            thread t(sc_phase1_bin_worker, std::ref(cur),std::ref(cur.bin_gates),std::ref(mult_array),std::ref(V_u0),std::ref(V_u1),std::ref(val),std::ref(beta_g),std::ref(beta_u),std::ref(L),std::ref(R),sumcheck_id); 
-            t.detach();
+            g_phase_threads.emplace_back(sc_phase1_bin_worker, std::ref(cur),std::ref(cur.bin_gates),std::ref(mult_array),std::ref(V_u0),std::ref(V_u1),std::ref(val),std::ref(beta_g),std::ref(beta_u),std::ref(L),std::ref(R),sumcheck_id);
         }
         while(!workerq.Empty())
             this_thread::sleep_for (std::chrono::microseconds(1));
         while(endq.Size()!=cur.bin_interval.size())
             this_thread::sleep_for (std::chrono::microseconds(1));
-        endq.Clear();
+        endq.Clear(); join_phase_threads();
     }
     else  for (auto &gate: cur.bin_gates) 
         {
@@ -320,14 +373,13 @@ void prover::sumcheckInitPhase2()
             for(int i=0;i<thd;i++)
             {
                 sum[i].clear(); 
-                thread t(sc_phase2_uni_worker, std::ref(cur.uni_gates),std::ref(sum[i]),std::ref(V_u0),std::ref(V_u1),std::ref(beta_g),std::ref(beta_u),std::ref(L),std::ref(R)); 
-                t.detach();
+                g_phase_threads.emplace_back(sc_phase2_uni_worker, std::ref(cur.uni_gates),std::ref(sum[i]),std::ref(V_u0),std::ref(V_u1),std::ref(beta_g),std::ref(beta_u),std::ref(L),std::ref(R));
             }
             while(!workerq.Empty())
                 this_thread::sleep_for (std::chrono::microseconds(1));
             while(endq.Size()!=cur.uni_interval.size())
                 this_thread::sleep_for (std::chrono::microseconds(1));
-            endq.Clear();
+            endq.Clear(); join_phase_threads();
             for(int i=0;i<thd;i++)
                 add_term+=sum[i];
     }
@@ -348,20 +400,29 @@ void prover::sumcheckInitPhase2()
         }
             for(int i=0;i<thd;i++)
             {
-                thread t(sc_phase2_bin_worker, std::ref(cur.bin_gates),std::ref(mult_array),std::ref(V_u0),std::ref(V_u1),std::ref(beta_g),std::ref(beta_u),std::ref(L),std::ref(R),sumcheck_id); 
-                t.detach();
+                g_phase_threads.emplace_back(sc_phase2_bin_worker, std::ref(cur.bin_gates),std::ref(mult_array),std::ref(V_u0),std::ref(V_u1),std::ref(beta_g),std::ref(beta_u),std::ref(L),std::ref(R),sumcheck_id);
             }
             while(!workerq.Empty())
                 this_thread::sleep_for (std::chrono::microseconds(1));
             while(endq.Size()!=cur.bin_interval.size())
                 this_thread::sleep_for (std::chrono::microseconds(1));
-            endq.Clear();
+            endq.Clear(); join_phase_threads();
     }
     else for (auto &gate: cur.bin_gates) 
     {
         bool idx = gate.getLayerIdV(sumcheck_id);
         auto V_u = !gate.getLayerIdU(sumcheck_id) ? V_u0 : V_u1;
         mult_array[idx][gate.v] = mult_array[idx][gate.v] + beta_g[gate.g] * beta_u[gate.u] * V_u * gate.sc;
+    }
+
+    if (forge_env_int("FORGE_V1") == (int)sumcheck_id && total[1] >= 2) {
+        // Malicious prover: change the layer-below values used in phase 2 by
+        // d with sum_v mult(v) d(v) = 0, so the phase-2 sum is unchanged but
+        // its final claim V(r_v) on the layer below is not the true one.
+        const F m0 = mult_array[1][0].b, m1 = mult_array[1][1].b;
+        V_mult[1][0] = linear_poly(V_mult[1][0].b + m1);
+        V_mult[1][1] = linear_poly(V_mult[1][1].b - m0);
+        fprintf(stderr, "[FORGE_V1] layer %d: phase-2 values of the layer below changed (sum kept)\n", (int)sumcheck_id);
     }
 
     round = 0;
@@ -425,6 +486,22 @@ void prover::sumcheckLassoInit(const vector<F> &s_u, const vector<F> &s_v,const 
     // execute_real_lasso_lookup_single_thread and verifyLasso.
     cout << "[Log] Prover: " << lasso_range_indices.size() << " range constraints will be enforced by independent LogUp lookup." << endl;
     //============================
+    if (forge_fcx_idx >= 0 && forge_fcx_idx < (long long)val[0].size()) {
+        val[0][forge_fcx_idx] = val[0][forge_fcx_idx] - F_ONE;
+        forge_fcx_idx = -1;
+    }
+    if (std::getenv("FORGE_MULT_NULL")) {
+        // Malicious prover: add d to mult with sum_x d(x) val0(x) = 0 and d != 0.
+        long long i0 = -1, i1 = -1;
+        for (size_t x = 0; x < val[0].size() && x < lasso_mult_v.size() && i1 < 0; ++x)
+            if (!val[0][x].isZero()) { if (i0 < 0) i0 = (long long)x; else i1 = (long long)x; }
+        if (i1 >= 0) {
+            const F a = val[0][i0], b = val[0][i1];
+            lasso_mult_v[i0] += b;
+            lasso_mult_v[i1] -= a;
+            fprintf(stderr, "[FORGE_MULT_NULL] mult[%lld] += val0[%lld], mult[%lld] -= val0[%lld]\n", i0, i1, i1, i0);
+        } else fprintf(stderr, "[FORGE_MULT_NULL] not applicable: fewer than two nonzero input cells\n");
+    }
 
     round = 0;
     prove_timer.stop();
@@ -450,6 +527,22 @@ quadratic_poly prover::sumcheckUpdate(const F &previous_random, vector<F> &r_arr
     for (int b = 0; b < 2; ++b)
         ret = ret + sumcheckUpdateEach(previous_random, b);
     ret = ret + quadratic_poly(F_ZERO, -add_term, add_term);
+
+    if (round == 1 && &r_arr == &r_u[sumcheck_id] && forge_env_int("FORGE_FS") == (int)sumcheck_id) {
+        // Malicious prover (zero-check layer, claim 0): derive the challenge c
+        // for the honest round polynomial, then send ret + e with
+        // e(0) + e(1) = -(ret(0) + ret(1)) and e(c) = 0. This passes only if
+        // the verifier's challenge is c, i.e. if it does not hash the message
+        // it actually received.
+        fs::Transcript peek = fs::tr();
+        peek.poly(ret);
+        const F c = peek.challenge();
+        const F d = F_ZERO - (ret.eval(F_ZERO) + ret.eval(F_ONE));
+        F inv;
+        F::inv(inv, F_ONE - c - c);
+        ret = ret + quadratic_poly(F_ZERO, d * inv, F_ZERO - d * c * inv);
+        fprintf(stderr, "[FORGE_FS] layer %d round 0: message changed after its challenge was derived\n", (int)sumcheck_id);
+    }
 
     prove_timer.stop();
     proof_size += F_BYTE_SIZE * 3;
@@ -528,12 +621,11 @@ quadratic_poly prover::sumcheckUpdateEach(const F &previous_random, bool idx)
         quadratic_poly qp[thd];
         for(int j=0;j<thd;j++)
         {
-            thread t(sumcheckUpdate_worker,std::ref(qp[j]),std::ref(tmp_v),std::ref(tmp_mult),std::ref(tmp_v_2),std::ref(tmp_mult_2),std::ref(L),std::ref(R),previous_random,total_size[idx]); 
-            t.detach();
+            g_phase_threads.emplace_back(sumcheckUpdate_worker,std::ref(qp[j]),std::ref(tmp_v),std::ref(tmp_mult),std::ref(tmp_v_2),std::ref(tmp_mult_2),std::ref(L),std::ref(R),previous_random,total_size[idx]);
         }
         while(endq.Size()!=(1<<k))
             this_thread::sleep_for(std::chrono::microseconds(1));
-        endq.Clear();
+        endq.Clear(); join_phase_threads();
         for(int j=0;j<thd;j++)
             ret=ret+qp[j];
         tt_f1.stop();
@@ -677,7 +769,7 @@ F prover::execute_real_lasso_lookup_single_thread(const F &r_point, u32 val_idx)
 
 void prover::commitInput(const vector<G1> &gens,int thr) 
 {
-    int len;
+    int len = (int)val[0].size();
     if (C.circuit[0].size != (1ULL << C.circuit[0].bit_length)) 
     {
         len=val[0].size();
@@ -703,7 +795,24 @@ void prover::commitInput(const vector<G1> &gens,int thr)
     Fr* dat=new Fr[1<<l];
     memset(dat,0,sizeof(Fr)*(1<<l));
     memcpy(dat,val[0].data(),sizeof(Fr)*val[0].size());
-    G1* ret=prover_commit(vi,(G1*)gens.data(),l,thr);
+    // The int64 Pippenger path commits convert(val0[i]), which is only the
+    // committed value when val0[i] is a small signed integer. A witness that
+    // holds any other field element (e.g. a malicious prover's advice q*) is
+    // committed with full scalars instead, so the commitment always binds the
+    // actual circuit input.
+    bool all_small=true;
+    for(int i=0;i<val[0].size() && all_small;i++)
+        if(Fr((long long)vi[i])!=val[0][i]) all_small=false;
+    G1* ret;
+    if(all_small) ret=prover_commit(vi,(G1*)gens.data(),l,thr);
+    else
+    {
+        fprintf(stderr,"[prover] input holds non-small field elements; committing with full scalars\n");
+        int halfl=l/2, rownum=1<<halfl, colnum=1<<(l-halfl);
+        ret=new G1[rownum];
+        #pragma omp parallel for schedule(static)
+        for(int i=0;i<rownum;i++) G1::mulVec(ret[i],(G1*)gens.data(),dat+(size_t)i*colnum,colnum);
+    }
     cc.comm=ret;
     cc.G=gens.back();
     cc.g=(G1*)gens.data();

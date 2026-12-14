@@ -3,17 +3,16 @@
 //
 // The zkGPT codebase uses two lookup tables:
 //
-//   (A) An identity range table T[j] = j over j ∈ [0, 2^16). Used for the
+//   (A) An identity range table T[j] = j over j ∈ [0, 2^64). Used for the
 //       quantization auxiliaries d1, d2, d3, s, dt2 in LayerNorm / GELU /
 //       Round / Softmax. This table is "structured + decomposable":
-//       T splits as T_1 ⊗ T_2 with 8-bit subtables and combining function
-//       g(t_1, t_2) = t_1·256 + t_2. Both subtables are identities whose MLE
-//       evaluates in O(log √N) without commitment. → Surge protocol, c=2.
+//       T splits into c = 4 identity subtables of 2^16 entries, combined as
+//       g(t_1..t_4) = Σ_α 2^{16(4-α)} t_α. Each subtable's MLE evaluates in
+//       O(16) field operations without commitment. → Surge protocol, c=4.
 //
 //   (B) An exponentiation table built by `neuralNetwork::compute_e_table()`
 //       (size 655360 ≈ 2^20), holding round(exp(-St·i)/Se) for the Softmax
-//       (t, E) pair lookup. The MLE has no closed-form, so by Bing-Jyue's
-//       guidance we set c=1 and treat the table itself as a committed
+//       (t, E) pair lookup. The MLE has no closed-form, so we set c=1 and treat the table itself as a committed
 //       polynomial. → Unstructured Lasso, c=1.
 //
 // Both variants share three pieces of cryptographic machinery:
@@ -38,6 +37,7 @@
 
 #include "global_var.hpp"
 #include "hyrax.hpp"
+#include "transcript.hpp"
 
 namespace lasso_core {
 
@@ -91,21 +91,22 @@ inline std::vector<F> eq_table(const F *z, int l) {
 }
 
 // ---------------------------------------------------------------------------
-//  Random sampling helpers. These approximate Fiat-Shamir with the same
-//  CSPRNG that the rest of the codebase uses; full FS-from-transcript can be
-//  layered on later without affecting the protocol structure.
+//  Verifier challenges: derived from the Fiat-Shamir transcript (fs::tr()).
+//  Every caller absorbs the prover messages a challenge must follow before
+//  asking for it.
 // ---------------------------------------------------------------------------
 
 inline F random_field() {
-    F r;
-    r.setByCSPRNG();
-    return r;
+    return fs::tr().challenge();
 }
 
 inline std::vector<F> random_field_vector(int n) {
-    std::vector<F> r(n);
-    for (int i = 0; i < n; ++i) r[i].setByCSPRNG();
-    return r;
+    return fs::tr().challenges((size_t)n);
+}
+
+// Receive the rows of a Hyrax commitment to a vector of log size l.
+inline void absorb_commitment(G1 *Tk, int l) {
+    fs::recv(Tk, (size_t)1 << (l / 2), fs::MSG_COMMITMENT, "commitment");
 }
 
 // ---------------------------------------------------------------------------
@@ -178,6 +179,21 @@ struct LassoBenchmark {
     double verifier_time_s  = 0.0;
     u64    proof_size_bytes = 0;
     const char *variant     = "";  // "Surge (decomposable)" or "Unstructured (c=1)"
+
+    // lasso-fork (witness binding): the verifier's random point z over the
+    // lookup index space and the committed lookup vectors opened at z (each
+    // opening checked against its Hyrax commitment). verifier::verifyLasso
+    // folds sum_k eq(z,k) * val0[idx_k] into the input-layer claim, so the
+    // values the Lasso argument checks are the values the circuit uses.
+    //   Surge:        bind_val0 = v(z)
+    //   Unstructured: bind_val0 = dim(z), bind_val1 = E(z)
+    std::vector<F> bind_point;
+    F    bind_val0 = F_ZERO;
+    F    bind_val1 = F_ZERO;
+    bool has_bind  = false;
+    // Set when an honest prover cannot produce a proof (its witness violates
+    // the relation). Not a verifier decision.
+    bool prover_abort = false;
 };
 
 }  // namespace lasso_core

@@ -13,7 +13,8 @@
 //
 //     T̃_α(z) = Σ_{i=0}^{7} 2^i · z_i.
 //
-// Protocol (Surge with c = 2):
+// Protocol (described for c = 2 and 8-bit subtables for readability; the
+// code runs the same steps with c = 4 and 16-bit subtables, range [0, 2^64)):
 //
 //   1. Prover collects the lookup vector v ∈ F^M from the witness positions
 //      `lasso_range_indices`, validates each v[k] ∈ [0, 2^16), and decomposes
