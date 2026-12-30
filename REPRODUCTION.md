@@ -59,7 +59,7 @@ vendor it; the notebook fetches it, or clone it manually into `3rd/`.
 
 ---
 
-## 3. Headline cost measurements (paper Table 2)
+## 3. Headline cost measurements (the paper's zkGPT cost table)
 
 ```bash
 LASSO_ADV_TEST=HONEST ./cmake-build-release/src/demo_llm_run
@@ -73,7 +73,35 @@ tampering and prints `All verification passed!!`. The bare invocation (no
 printing `Verification fail, phase1, circuit 3, current bit 0`; it is not the
 headline measurement, and fixing that legacy path is left for a later cleanup.
 
-Machine for the reported numbers: single Lambda Cloud A100-SXM4-40GB instance,
+**Numbers reported in the paper.** The paper's cost table (zkGPT fork against
+the release) is a later measurement than the table below, on the GPT-2-shaped
+circuit with 12 blocks, 12 heads and a nonzero input of 30 rows of 768 values,
+on one machine. The fork column is this branch's commit d323f70. Its release
+column carries the one-line completeness fix described in the paper, adds back
+the weight commitment that the release's printed total leaves out, and books
+the GKR verifier's predicate work as verifier time, as the fork does:
+
+| Metric | Release | Corrected fork | Ratio |
+|---|---|---|---|
+| Total prover time | 58.0 s | 342.3 s | 5.9x |
+| Verifier time | 5.2 s | 12.7 s | 2.4x |
+| Total proof size | 743 kB | 2,242 kB | 3.0x |
+
+Three further runs of the same commit on a second A100 instance gave a mean of
+334.8 s prover time, 12.4 s verifier time and the same 2,242 kB proof.
+
+The table below is the earlier measurement (2026-11-28), kept for reference.
+Use the paper's numbers above. The two tables differ for two reasons. The
+earlier fork predates commit d323f70, which added the Fiat-Shamir transcript,
+the binding of the lookup and range arguments to the committed witness, the
+zero-region constraints, the p_max and sigma bounds and public parameters
+rebuilt by the verifier.
+The earlier release column used the release's own printed totals, which leave
+out the 41 s weight commitment, book the predicate work as prover time, and
+count proof bytes at 16 bytes per field element without the input commitment
+and the matrix-product sumchecks.
+
+Machine for the earlier numbers: single Lambda Cloud A100-SXM4-40GB instance,
 host AMD EPYC CPU, BN254 curve via `mcl-bn254`, 32 OpenMP threads. zkGPT proving
 runs on the CPU, so the GPU is not used by this binary.
 
